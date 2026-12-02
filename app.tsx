@@ -1,72 +1,143 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type CSSProperties } from "react";
 import {
   definePluginApp,
   experimental_Icon as Icon,
-  experimental_useSidebarThreads,
+  experimental_useThread,
   UrlLink,
   useBbContext,
   useSdk,
   useSidebarSplitLayout,
+  type PluginBrowserBbSdk,
+  type PluginThreadActionDataInput,
+  type PluginThreadActionTarget,
 } from "@get-bb/plugin-sdk/app";
 import { conversationTexts, hostName, latestPrs, mergePrs, prHost, prLabel, prUrl, type PrRef } from "./prs";
 import "./app.css";
 
-type TimelineRequest = { trigger: string; controller?: AbortController };
+function externalStore<T>(initial: T) {
+  let snapshot = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    set(next: T) {
+      if (Object.is(snapshot, next)) return;
+      snapshot = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
 
-function useMentionedPrs(threadIds: readonly string[]) {
-  const sdk = useSdk();
-  const { threads } = experimental_useSidebarThreads();
-  const requests = useRef(new Map<string, TimelineRequest>());
-  const [prs, setPrs] = useState<ReadonlyMap<string, readonly PrRef[]>>(() => new Map());
+type Trigger = { status: PluginThreadActionTarget["status"]; updatedAt?: number };
+type ThreadRefresh = { trigger?: Trigger; watched: boolean; controller?: AbortController };
 
-  useEffect(() => {
-    const current = requests.current;
-    return () => {
-      for (const request of current.values()) request.controller?.abort();
-      current.clear();
-    };
-  }, [sdk]);
+function createPrStore(sdk: PluginBrowserBbSdk) {
+  const prs = externalStore<ReadonlyMap<string, readonly PrRef[]>>(new Map());
+  const refreshes = new Map<string, ThreadRefresh>();
 
-  // Reconcile by thread, so a change in one pane doesn't restart other requests.
-  useEffect(() => {
-    const visible = new Set(threadIds);
-    const triggers = new Map(threads.filter((thread) => visible.has(thread.id)).map((thread) => [
-      thread.id,
-      `${thread.status}:${thread.status === "idle" ? thread.updatedAt : ""}`,
-    ]));
-    const current = requests.current;
-    for (const [threadId, request] of current) {
-      if (!visible.has(threadId) && request.controller) {
-        request.controller.abort();
-        current.delete(threadId);
+  function refresh(threadId: string, entry: ThreadRefresh, next?: Trigger) {
+    const previous = entry.trigger;
+    const statusChanged = previous && next && previous.status !== next.status;
+    const idleTimeChanged = previous?.updatedAt !== undefined && next?.updatedAt !== undefined
+      && previous.updatedAt !== next.updatedAt;
+
+    // The target has no timestamp. The first idle timestamp sets a baseline, not a second fetch.
+    if (next && (!previous || statusChanged || next.updatedAt !== undefined)) entry.trigger = next;
+    if (refreshes.has(threadId) && !statusChanged && !idleTimeChanged) return;
+
+    entry.controller?.abort();
+    const controller = new AbortController();
+    entry.controller = controller;
+    refreshes.set(threadId, entry);
+    void sdk.threads.timeline({ threadId, includeNestedRows: "true", segmentLimit: "100", signal: controller.signal })
+      .then((timeline) => {
+        if (controller.signal.aborted) return;
+        const fresh = latestPrs(conversationTexts(timeline.rows));
+        const earlier = prs.get();
+        prs.set(new Map(earlier).set(threadId, mergePrs(fresh, earlier.get(threadId) ?? [])));
+      })
+      .catch(() => {
+        // Offline or the thread is gone: keep earlier PRs until the next refresh.
+      })
+      .finally(() => {
+        if (entry.controller === controller) entry.controller = undefined;
+      });
+  }
+
+  return {
+    prs,
+    reconcile({ threadIds, experimental_threads }: PluginThreadActionDataInput) {
+      const visible = new Set(threadIds);
+      for (const [id, entry] of refreshes) {
+        if (visible.has(id)) continue;
+        entry.controller?.abort();
+        refreshes.delete(id);
       }
-    }
-    for (const threadId of threadIds) {
-      const trigger = triggers.get(threadId) ?? "";
-      const earlier = current.get(threadId);
-      if (earlier?.trigger === trigger) continue;
-      earlier?.controller?.abort();
-      const controller = new AbortController();
-      const request: TimelineRequest = { trigger, controller };
-      current.set(threadId, request);
-      void sdk.threads.timeline({ threadId, includeNestedRows: "true", segmentLimit: "100", signal: controller.signal })
-        .then((timeline) => {
-          if (controller.signal.aborted) return;
-          const fresh = latestPrs(conversationTexts(timeline.rows));
-          setPrs((previous) => {
-            const next = new Map(previous);
-            next.set(threadId, mergePrs(fresh, previous.get(threadId) ?? []));
-            return next;
-          });
-        })
-        .catch(() => {
-          // Offline or the thread is gone: keep earlier PRs until the next refresh.
-        })
-        .finally(() => { request.controller = undefined; });
-    }
-  });
+      const targets = new Map(experimental_threads.map(({ id, status }) => [id, { status }]));
+      for (const id of visible) {
+        const entry = refreshes.get(id) ?? { watched: false };
+        // Once ready, the watcher owns the trigger; the target may still have an older status.
+        if (!entry.watched) refresh(id, entry, targets.get(id));
+      }
+    },
+    watch(threadId: string, trigger?: Trigger) {
+      const entry = refreshes.get(threadId);
+      if (!entry) return;
+      entry.watched = trigger !== undefined;
+      if (trigger) refresh(threadId, entry, trigger);
+    },
+    dispose() {
+      for (const entry of refreshes.values()) entry.controller?.abort();
+      refreshes.clear();
+      prs.set(new Map());
+    },
+  };
+}
 
-  return prs;
+type PrStore = ReturnType<typeof createPrStore>;
+const visibleThreads = externalStore<{ store: PrStore; ids: readonly string[] } | null>(null);
+
+export function resetPrLinkThreadsForTests() {
+  visibleThreads.get()?.store.dispose();
+  visibleThreads.set(null);
+}
+
+function useMentionedPrs({ threadIds, experimental_threads }: PluginThreadActionDataInput) {
+  const sdk = useSdk();
+  const store = useMemo(() => createPrStore(sdk), [sdk]);
+  useEffect(() => () => {
+    store.dispose();
+    if (visibleThreads.get()?.store === store) visibleThreads.set(null);
+  }, [store]);
+
+  useEffect(() => {
+    store.reconcile({ threadIds, experimental_threads });
+    const current = visibleThreads.get();
+    if (current?.store !== store || threadIds.length !== current.ids.length || threadIds.some((id, i) => id !== current.ids[i])) {
+      visibleThreads.set({ store, ids: threadIds });
+    }
+  }, [store, threadIds, experimental_threads]);
+
+  return useSyncExternalStore(store.prs.subscribe, store.prs.get);
+}
+
+function ThreadWatcher({ store, threadId }: { store: PrStore; threadId: string }) {
+  const { thread } = experimental_useThread(threadId);
+  const status = thread?.status;
+  const updatedAt = thread?.status === "idle" ? thread.updatedAt : undefined;
+  useEffect(() => () => store.watch(threadId), [store, threadId]);
+  useEffect(() => {
+    store.watch(threadId, status === undefined ? undefined : { status, updatedAt });
+  }, [store, threadId, status, updatedAt]);
+  return null;
+}
+
+function ThreadWatchers() {
+  const visible = useSyncExternalStore(visibleThreads.subscribe, visibleThreads.get);
+  return visible?.ids.map((id) => <ThreadWatcher key={id} store={visible.store} threadId={id} />);
 }
 
 const MENU_WIDTH = 300;
@@ -153,6 +224,10 @@ function toggleMenuForThread(threadId: string, prs: readonly PrRef[], label: str
 }
 
 function PrLinkMenuOverlay() {
+  return <><ThreadWatchers /><PrLinkMenu /></>;
+}
+
+function PrLinkMenu() {
   const menu = useSyncExternalStore(subscribe, getMenu);
   const { threadId } = useBbContext();
   const splitLayout = useSidebarSplitLayout();
@@ -265,7 +340,7 @@ export default definePluginApp((app) => {
     icon: "GitPullRequest",
     group: "pr-link",
     placement: "header",
-    useData: ({ threadIds }) => useMentionedPrs(threadIds),
+    useData: useMentionedPrs,
     item: ({ thread, data, navigate }) => {
       const prs = data.get(thread.id);
       const latest = prs?.[0];

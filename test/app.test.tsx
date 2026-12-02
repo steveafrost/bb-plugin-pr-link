@@ -2,14 +2,27 @@ import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   experimental_useAppPanel,
+  experimental_useThreadRequests,
   useBbNavigate,
   useSdk,
+  type ExperimentalThread,
+  type ExperimentalThreadState,
   type PluginBrowserBbSdk,
-  type PluginSidebarThread,
+  type PluginThreadActionDataInput,
   type PluginThreadActionTarget,
 } from "@get-bb/plugin-sdk/app";
 import { loadPluginApp, renderSlot, type CapturedPluginApp, type RenderSlotOptions } from "@get-bb/plugin-sdk/testing/app";
-import app, { findMenuAnchor, menuPlacement, resetPrLinkMenuForTests } from "../app";
+import app, { findMenuAnchor, menuPlacement, resetPrLinkMenuForTests, resetPrLinkThreadsForTests } from "../app";
+
+// Every test forbids the sidebar hook, including when a visible thread is absent from the sidebar.
+vi.mock(import("@get-bb/plugin-sdk/app"), async (importOriginal) => {
+  const sdk = await importOriginal();
+  return {
+    ...sdk,
+    experimental_useSidebarThreads: () => { throw new Error("PR Link must not subscribe to the sidebar"); },
+    useSdk: vi.fn(sdk.useSdk),
+  };
+});
 
 let registered: CapturedPluginApp;
 const target: PluginThreadActionTarget = {
@@ -22,6 +35,7 @@ const target: PluginThreadActionTarget = {
   pinnedAt: null,
   sectionId: null,
   isUnread: false,
+  isHidden: false,
   environment: null,
 };
 const github = "https://github.com/acme/widgets/pull/42";
@@ -32,24 +46,32 @@ beforeAll(async () => { registered = await loadPluginApp(app); });
 afterEach(() => {
   cleanup();
   resetPrLinkMenuForTests();
+  resetPrLinkThreadsForTests();
+  vi.mocked(useSdk).mockReset();
   vi.restoreAllMocks();
 });
 
 type TimelineInput = Parameters<PluginBrowserBbSdk["threads"]["timeline"]>[0];
-type Timeline = Awaited<ReturnType<PluginBrowserBbSdk["threads"]["timeline"]>>;
+type Timeline = Extract<Awaited<ReturnType<PluginBrowserBbSdk["threads"]["timeline"]>>, { rows: readonly unknown[] }>;
 const timeline = (...texts: string[]) => ({
   rows: texts.map((text) => ({ kind: "conversation", text })),
 }) as Timeline;
 
-type HeaderProps = { threadIds: readonly string[] };
+function watchedThread(id: string, archivedAt: number | null = null) {
+  return { id, archivedAt, status: "idle", updatedAt: 1 } as ExperimentalThread;
+}
 
-function TestHeader({ threadIds }: HeaderProps) {
+type HeaderProps = PluginThreadActionDataInput & { showOverlay?: boolean };
+
+function TestHeader({ threadIds, experimental_threads }: HeaderProps) {
   const slot = registered.threadActions[0];
-  const data = slot.useData?.({ threadIds });
+  const data = slot.useData?.({ threadIds, experimental_threads });
   const sdk = useSdk();
   const navigate = useBbNavigate();
-  const experimental_panel = experimental_useAppPanel();
-  const action = slot.item({ thread: target, data, sdk, navigate, experimental_panel });
+  const panel = experimental_useAppPanel();
+  const threadRequests = experimental_useThreadRequests();
+  const thread = experimental_threads.find(({ id }) => id === target.id) ?? target;
+  const action = slot.item({ thread, data, sdk, navigate, panel, threadRequests, composer: null });
   return (
     <header>
       <span data-thread-header-responsive-action="">
@@ -59,18 +81,25 @@ function TestHeader({ threadIds }: HeaderProps) {
   );
 }
 
-function mount(readTimeline: (args: TimelineInput) => Promise<Timeline>, options: RenderSlotOptions = {}, threadIds = [target.id]) {
+function mount(readTimeline: (args: TimelineInput) => Promise<Timeline>, options: RenderSlotOptions = {}, header: Partial<HeaderProps> = {}) {
   const { component: Overlay } = registered.appOverlays[0];
   function Host(props: HeaderProps) {
-    return <><TestHeader {...props} /><Overlay /><button>Outside</button></>;
+    return <><TestHeader {...props} />{props.showOverlay !== false && <Overlay />}<button>Outside</button></>;
   }
-  const view = renderSlot({ component: Host }, { threadIds }, {
+  let props: HeaderProps = { threadIds: [target.id], experimental_threads: [target], ...header };
+  const view = renderSlot({ component: Host }, props, {
     context: { threadId: target.id },
     openUrl: () => true,
-    sdk: { threads: { timeline: readTimeline as PluginBrowserBbSdk["threads"]["timeline"] } },
+    sdk: { threads: { timeline: readTimeline } },
     ...options,
   });
-  return { ...view, update: (props: HeaderProps) => view.lifecycle.rerender(<Host {...props} />) };
+  return {
+    ...view,
+    update: (next: Partial<HeaderProps> = {}) => {
+      props = { ...props, ...next };
+      view.lifecycle.rerender(<Host {...props} />);
+    },
+  };
 }
 
 function stubRect(element: Element, x: number, y: number, width: number, height: number) {
@@ -174,34 +203,106 @@ describe("PR Link header action", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
-  it("refreshes by thread trigger, merges earlier PRs, and ignores aborted results", async () => {
-    type SidebarFixture = Pick<PluginSidebarThread, "id" | "status" | "updatedAt">;
-    const first: SidebarFixture = { id: target.id, status: "idle", updatedAt: 1 };
-    const second: SidebarFixture = { id: "thread-b", status: "idle", updatedAt: 1 };
+  it("refreshes on target status changes without an overlay and deduplicates unchanged targets", async () => {
+    const read = vi.fn(async () => timeline(github));
+    const view = mount(read, {}, { showOverlay: false });
+    expect(await screen.findByRole("button", { name: "PR #42" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      view.update({ experimental_threads: [{ ...target, status: "active" }] });
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      view.update({ experimental_threads: [{ ...target, status: "active", isUnread: true }] });
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      view.update({ experimental_threads: [target] });
+    });
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([false, true])("refreshes an idle thread from its individual state (archived: %s)", async (archived) => {
+    const archivedAt = archived ? 1 : null;
+    const thread = watchedThread(target.id, archivedAt);
+    const state: ExperimentalThreadState = archived ? { status: "loading", thread: null } : { status: "ready", thread };
+    const read = vi.fn(async () => timeline(github));
+    const view = mount(read, {
+      threads: { [target.id]: state },
+    }, { experimental_threads: archived ? [] : [{ ...target, archivedAt }] });
+
+    expect(await screen.findByRole("button", { name: "PR #42" })).toBeTruthy();
+    if (archived) {
+      // The SDK fixture retains this object across renders, like a lookup that finishes later.
+      Object.assign(state, { status: "ready", thread });
+      view.update();
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+    thread.updatedAt++;
+    read.mockResolvedValue(timeline(delta));
+    view.update();
+    expect(await screen.findByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(2);
+    view.update();
+    thread.title = "Unrelated metadata change";
+    view.update();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts the old timeline when the SDK changes", async () => {
+    let oldSignal: AbortSignal | undefined;
+    let resolveOld!: (response: Timeline) => void;
+    const view = mount(({ signal }) => new Promise<Timeline>((resolve) => {
+      oldSignal = signal;
+      resolveOld = resolve;
+    }));
+    expect(oldSignal?.aborted).toBe(false);
+
+    const sdkHook = vi.mocked(useSdk);
+    const original = sdkHook.mock.results.at(-1)?.value as PluginBrowserBbSdk;
+    const newRead = vi.fn(async () => timeline(github));
+    sdkHook.mockReturnValue({ ...original, threads: { ...original.threads, timeline: newRead } });
+    view.update();
+    expect(oldSignal?.aborted).toBe(true);
+    expect(await screen.findByRole("button", { name: "PR #42" })).toBeTruthy();
+
+    await act(async () => { resolveOld(timeline(delta)); });
+    expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
+    expect(newRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("deduplicates both sources, preserves Delta routing, and ignores aborted results", async () => {
+    const first = watchedThread(target.id);
+    const second = watchedThread("thread-b");
     const threadIds = [first.id, second.id];
     const pending: { input: TimelineInput; resolve: (result: Timeline) => void }[] = [];
     const read = vi.fn((input: TimelineInput) => new Promise<Timeline>((resolve) => { pending.push({ input, resolve }); }));
-    // Sidebar fixture only needs the fields the plugin reads; retain the same objects to simulate updates.
-    const view = mount(read, { sidebarThreads: { threads: [first, second] as PluginSidebarThread[] } }, threadIds);
+    const view = mount(read, {
+      threads: { [first.id]: { status: "ready", thread: first }, [second.id]: { status: "ready", thread: second } },
+    }, { threadIds });
     expect(pending.map(({ input }) => input.threadId)).toEqual(threadIds);
     const resolve = (request: number, ...texts: string[]) => act(async () => { pending[request].resolve(timeline(...texts)); });
-    await resolve(0, github);
-    expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
+    const explicitDelta = "https://delta.shopify.io/acme/widgets/pull/42";
+    await resolve(0, explicitDelta);
+    expect(screen.getByRole("button", { name: "PR #42" }).title).toBe("acme/widgets#42 · Delta");
 
     first.updatedAt++;
-    view.update({ threadIds });
+    view.update();
     expect(read).toHaveBeenCalledTimes(3);
     expect(pending[1].input.signal?.aborted).toBe(false);
+
     first.status = "active";
-    view.update({ threadIds });
+    view.update({ experimental_threads: [{ ...target, status: "active" }] });
     expect(read).toHaveBeenCalledTimes(4);
     expect(pending[2].input.signal?.aborted).toBe(true);
     first.updatedAt++;
-    view.update({ threadIds });
+    view.update();
     expect(read).toHaveBeenCalledTimes(4);
-    await resolve(3, delta);
+    await resolve(3, "acme/widgets#42");
     await resolve(2, third);
-    expect(screen.getByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "PR #42" }));
+    expect(view.inspection.navigateCalls).toEqual([{ method: "openUrl", url: explicitDelta }]);
 
     view.update({ threadIds: [first.id] });
     expect(pending[1].input.signal?.aborted).toBe(true);
