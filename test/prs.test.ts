@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { prHost, prUrl, conversationTexts, findPrRefs, latestPrs, mergePrs, prLabel } from "../prs.ts";
+import { prHost, prUrl, conversationMessages, conversationTexts, findPrRefs, latestPrs, mergePrs, prLabel, prsEqual } from "../prs.ts";
 
 const labels = (text: string) => findPrRefs(text).map(prLabel);
 
@@ -94,5 +94,105 @@ test("conversationTexts walks nested rows and skips work rows", () => {
     { kind: "conversation", role: "user", text: "one" },
     { kind: "turn", children: [{ kind: "work", text: "shop/world#9" }, { kind: "conversation", role: "assistant", text: "two" }] },
   ];
+  assert.deepEqual(conversationTexts(rows), ["one", "two"]);
+});
+
+test("matches URL hosts in any case", () => {
+  const [github, delta, byor] = findPrRefs(
+    "https://GitHub.com/acme/app/pull/1 HTTPS://DELTA.SHOPIFY.IO/acme/app/pull/2 https://BYOR.quick.Shopify.io/repos/acme/app/pulls/3",
+  );
+  assert.deepEqual([github, delta, byor].map((ref) => prLabel(ref!)), ["acme/app#1", "acme/app#2", "acme/app#3"]);
+  assert.equal(github!.onGitHub, true);
+  assert.equal(delta!.onDelta, true);
+  assert.equal(prHost(byor!), "github");
+});
+
+test("a .git suffix does not get a placeholder past the filter", () => {
+  assert.deepEqual(labels("https://github.com/acme/repo.git/pull/6 owner/repo.git#1 acme/Repository.GIT#2"), []);
+  assert.deepEqual(labels("https://github.com/acme/widgets.git/pull/6"), ["acme/widgets#6"]);
+});
+
+test("ignores two-segment relative file links in shorthand", () => {
+  assert.deepEqual(labels("see src/app.tsx#12, test/prs.test.ts#3, docs/README.md#4 and config/deploy.YML#5"), []);
+  assert.deepEqual(labels("lib/styles.css#1 db/schema.sql#2 assets/logo.svg#3 app/Gemfile.lock#4 proto/api.proto#5"), []);
+  // Not GitHub owner names: a leading or trailing hyphen, "_" or ".", or digits only.
+  assert.deepEqual(labels("-acme/app#1 acme-/app#2 my_org/app#3 v1.2/app#4 2026/notes#5"), []);
+  assert.deepEqual(
+    labels("next/next.js#1234 foo-org/bar.github.io#1 get-bb/marketplace#587 a1/b#2 7up/app#3"),
+    ["next/next.js#1234", "foo-org/bar.github.io#1", "get-bb/marketplace#587", "a1/b#2", "7up/app#3"],
+  );
+  // A URL names its repo outright, so the file filter does not apply to it.
+  assert.deepEqual(labels("https://github.com/my_org/notes.md/pull/9"), ["my_org/notes.md#9"]);
+});
+
+const CUTOVER = Date.UTC(2026, 11, 7);
+const marketplace = "shopify-playground/bb-marketplace";
+
+test("bb-marketplace shorthand routes to Delta from its cut-over", () => {
+  const url = (text: string, createdAt?: number) => findPrRefs(text, createdAt).map(prUrl);
+  assert.deepEqual(url(`${marketplace}#139`, CUTOVER), [`https://delta.shopify.io/${marketplace}/pull/139`]);
+  assert.deepEqual(url(`Shopify-Playground/BB-Marketplace#139`, CUTOVER + 1), ["https://delta.shopify.io/Shopify-Playground/BB-Marketplace/pull/139"]);
+  assert.deepEqual(url(`https://byor.quick.shopify.io/repos/${marketplace}/pulls/139`, CUTOVER), [`https://delta.shopify.io/${marketplace}/pull/139`]);
+  assert.deepEqual(url(`${marketplace}#139`, CUTOVER - 1), [`https://github.com/${marketplace}/pull/139`]);
+  assert.deepEqual(url(`${marketplace}#139`), [`https://github.com/${marketplace}/pull/139`]);
+  assert.deepEqual(url(`https://github.com/${marketplace}/pull/139`, CUTOVER), [`https://github.com/${marketplace}/pull/139`]);
+  assert.deepEqual(url("shopify-playground/tributary#22", CUTOVER), ["https://github.com/shopify-playground/tributary/pull/22"]);
+});
+
+test("latestPrs takes messages with timestamps", () => {
+  const prs = latestPrs([
+    { text: `${marketplace}#132`, createdAt: CUTOVER - 1 },
+    `${marketplace}#133`,
+    { text: `${marketplace}#139`, createdAt: CUTOVER },
+  ]);
+  assert.deepEqual(prs.map(prUrl), [
+    `https://delta.shopify.io/${marketplace}/pull/139`,
+    `https://github.com/${marketplace}/pull/133`,
+    `https://github.com/${marketplace}/pull/132`,
+  ]);
+});
+
+test("a PR linked on both GitHub and Delta keeps both links", () => {
+  const github = `https://github.com/${marketplace}/pull/139`;
+  const delta = `https://delta.shopify.io/${marketplace}/pull/139`;
+  assert.deepEqual(latestPrs([github, delta]).map(prUrl), [delta, github]);
+  assert.deepEqual(latestPrs([delta, github]).map(prUrl), [github, delta]);
+  assert.deepEqual(latestPrs([delta, github, delta]).map(prUrl), [delta, github]);
+  // Shorthand is one of them, not a third entry. It joins the Delta link.
+  assert.deepEqual(latestPrs([github, delta, github, `${marketplace}#139`]).map(prUrl), [delta, github]);
+  assert.deepEqual(latestPrs([`${marketplace}#139`, github]).map(prUrl), [github]);
+  assert.deepEqual(latestPrs([github, `${marketplace}#139`]).map(prUrl), [github]);
+
+  assert.deepEqual(mergePrs(latestPrs([delta]), latestPrs([github])).map(prUrl), [delta, github]);
+  assert.deepEqual(mergePrs(latestPrs([github]), latestPrs([delta])).map(prUrl), [github, delta]);
+  assert.deepEqual(mergePrs(latestPrs([github]), latestPrs([github, delta])).map(prUrl), [github, delta]);
+  assert.deepEqual(mergePrs(latestPrs([`${marketplace}#139`]), latestPrs([github, delta])).map(prUrl), [delta, github]);
+  assert.deepEqual(mergePrs(latestPrs([delta]), latestPrs([`${marketplace}#139`])).map(prUrl), [delta]);
+  assert.deepEqual(mergePrs(latestPrs([github]), latestPrs([`${marketplace}#139`])).map(prUrl), [github]);
+});
+
+test("a github.com link to a shop/world PR on Delta is the same entry as its Delta link", () => {
+  const prs = latestPrs(["https://github.com/shop/world/pull/2261375", "https://delta.shopify.io/shop/world/pull/2261375", "shop/world#2261375"]);
+  assert.deepEqual(prs.map(prUrl), ["https://delta.shopify.io/shop/world/pull/2261375"]);
+});
+
+test("prsEqual compares PRs, order and host evidence", () => {
+  const list = latestPrs(["acme/app#1", "https://delta.shopify.io/acme/app/pull/2"]);
+  assert.equal(prsEqual(list, latestPrs(["acme/app#1", "https://delta.shopify.io/acme/app/pull/2"])), true);
+  assert.equal(prsEqual(list, [...list].reverse()), false);
+  assert.equal(prsEqual(list, list.slice(1)), false);
+  assert.equal(prsEqual(latestPrs(["acme/app#2"]), latestPrs(["Acme/app#2"])), false);
+  assert.equal(prsEqual(latestPrs(["acme/app#2"]), latestPrs(["acme/app#3"])), false);
+  assert.equal(prsEqual(latestPrs(["acme/app#2"]), latestPrs(["https://delta.shopify.io/acme/app/pull/2"])), false);
+  assert.equal(prsEqual(latestPrs(["acme/app#2"]), latestPrs(["https://github.com/acme/app/pull/2"])), false);
+  assert.equal(prsEqual([], []), true);
+});
+
+test("conversationMessages keeps each message's timestamp", () => {
+  const rows = [
+    { kind: "conversation", text: "one", createdAt: 5 },
+    { kind: "turn", createdAt: 6, children: [{ kind: "work", text: "skip", createdAt: 7 }, { kind: "conversation", text: "two", createdAt: "8" }] },
+  ];
+  assert.deepEqual(conversationMessages(rows), [{ text: "one", createdAt: 5 }, { text: "two", createdAt: undefined }]);
   assert.deepEqual(conversationTexts(rows), ["one", "two"]);
 });
