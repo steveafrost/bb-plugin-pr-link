@@ -1,12 +1,19 @@
 /**
  * A pull request named in chat: owner/repo and number. `onDelta` is set when it
- * was mentioned by a delta.shopify.io URL, which proves Delta hosts it.
+ * was mentioned by a delta.shopify.io URL (or by shorthand after its repo moved
+ * to Delta), which proves Delta hosts it. `onGitHub` is set when it was
+ * mentioned by a github.com URL.
  */
-export type PrRef = { owner: string; repo: string; number: number; onDelta?: boolean };
+export type PrRef = { owner: string; repo: string; number: number; onDelta?: boolean; onGitHub?: boolean };
+
+/** A chat message and, when known, when it was sent (epoch milliseconds). */
+export type ConversationMessage = { text: string; createdAt?: number };
 
 const SEGMENT = "[A-Za-z0-9_.-]+";
-/** Index of the Delta URL alternative in PATTERN (each alternative has 3 groups). */
+/** Indexes of the alternatives in PATTERN (each alternative has 3 groups). */
+const GITHUB_ALTERNATIVE = 1;
 const DELTA_ALTERNATIVE = 2;
+const BARE_ALTERNATIVE = 3;
 // Each alternative captures owner, repo, number. Issues are deliberately not matched.
 const PATTERN = new RegExp(
   [
@@ -19,8 +26,26 @@ const PATTERN = new RegExp(
     // shop/world#123 (not part of a path or URL)
     `(?<![\\w/.:-])(${SEGMENT})/(${SEGMENT})#(\\d+)\\b`,
   ].join("|"),
-  "g",
+  "gi",
 );
+
+/** Repos that moved from GitHub to Delta: shorthand written from the cut-over on means the Delta PR. */
+const DELTA_MIGRATED_REPOS: Readonly<Record<string, number>> = {
+  "shopify-playground/bb-marketplace": Date.UTC(2026, 11, 7),
+};
+
+// "src/app.tsx#12" is a file link, not a PR. GitHub owners have no "_" or ".", and are not all digits.
+const BARE_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
+// ".js" (next/next.js#1) and ".io" (foo/bar.github.io#1) are real repo names, so they are not listed.
+const FILE_EXTENSION = new RegExp(
+  `\\.(?:${[
+    "ts", "tsx", "jsx", "mjs", "cjs", "mts", "cts", "md", "markdown", "rb", "py", "go", "rs", "json", "css", "scss", "less",
+    "html", "htm", "yml", "yaml", "txt", "sh", "zsh", "sql", "java", "kt", "swift", "c", "h", "cpp", "toml", "xml", "svg",
+    "png", "jpg", "jpeg", "webp", "lock", "env", "erb", "haml", "graphql", "gql", "proto",
+  ].join("|")})$`,
+  "i",
+);
+const isFileLink = (owner: string, repo: string) => !BARE_OWNER.test(owner) || /^\d+$/.test(owner) || FILE_EXTENSION.test(repo);
 
 // Example text in docs and chat ("owner/repo#123"), not a real PR.
 const PLACEHOLDER_OWNERS = new Set(["owner", "org", "organization", "user", "username", "your-org", "your-name", "you", "example", "foo"]);
@@ -33,48 +58,101 @@ const isPlaceholder = (owner: string, repo: string) =>
 
 const keyOf = (ref: PrRef) => `${ref.owner}/${ref.repo}#${ref.number}`.toLowerCase();
 
-/** Every PR named in `text`, in order of appearance (duplicates kept). */
-export function findPrRefs(text: string): PrRef[] {
+/**
+ * Every PR named in `text`, in order of appearance (duplicates kept). `createdAt`
+ * is when the message was sent; it routes shorthand for repos that moved to Delta.
+ */
+export function findPrRefs(text: string, createdAt?: number): PrRef[] {
   const refs: PrRef[] = [];
   for (const match of text.matchAll(PATTERN)) {
     const groups = match.slice(1);
     const start = groups.findIndex((value) => value !== undefined);
     if (start < 0) continue;
-    const [owner, repo, digits] = groups.slice(start, start + 3) as [string, string, string];
+    const [owner, rawRepo, digits] = groups.slice(start, start + 3) as [string, string, string];
+    const repo = rawRepo.replace(/\.git$/i, "");
     const number = Number(digits);
-    if (isPlaceholder(owner, repo)) continue;
+    const alternative = start / 3;
+    if (!repo || isPlaceholder(owner, repo)) continue;
     if (owner.includes("..") || repo.includes("..") || !Number.isSafeInteger(number) || number <= 0) continue;
-    const ref: PrRef = { owner, repo: repo.replace(/\.git$/i, ""), number };
-    if (start / 3 === DELTA_ALTERNATIVE) ref.onDelta = true;
+    if (alternative === BARE_ALTERNATIVE && isFileLink(owner, repo)) continue;
+    const ref: PrRef = { owner, repo, number };
+    if (alternative === DELTA_ALTERNATIVE) ref.onDelta = true;
+    else if (alternative === GITHUB_ALTERNATIVE) ref.onGitHub = true;
+    else {
+      const cutover = DELTA_MIGRATED_REPOS[`${owner}/${repo}`.toLowerCase()];
+      if (cutover !== undefined && createdAt !== undefined && createdAt >= cutover) ref.onDelta = true;
+    }
     refs.push(ref);
   }
   return refs;
 }
 
-/** Distinct PRs across `texts` (oldest message first), most recently mentioned first. */
-export function latestPrs(texts: readonly string[]): PrRef[] {
+/**
+ * The host a mention proves: "d" Delta, "g" GitHub, "" for shorthand, which
+ * proves none. A github.com link to a PR that Delta hosts counts as Delta.
+ */
+function evidence(ref: PrRef): "d" | "g" | "" {
+  if (ref.onDelta) return "d";
+  if (!ref.onGitHub) return "";
+  return prHost(ref) === "delta" ? "d" : "g";
+}
+const withEvidence = (ref: PrRef, host: "d" | "g"): PrRef =>
+  host === "d" ? { ...ref, onDelta: true } : { ...ref, onGitHub: true };
+
+/**
+ * Distinct PRs across `inputs` (oldest message first), most recently mentioned
+ * first. A PR linked on both Delta and GitHub stays as two entries; shorthand
+ * joins the entry that has host evidence (Delta first).
+ */
+export function latestPrs(inputs: readonly (string | ConversationMessage)[]): PrRef[] {
+  // Keyed by PR, then by evidence.
   const byKey = new Map<string, PrRef>();
-  for (const text of texts) {
-    for (const ref of findPrRefs(text)) {
+  const put = (key: string, ref: PrRef) => {
+    byKey.delete(key);
+    byKey.set(key, ref);
+  };
+  for (const input of inputs) {
+    const message = typeof input === "string" ? { text: input } : input;
+    for (const ref of findPrRefs(message.text, message.createdAt)) {
       const key = keyOf(ref);
-      const earlier = byKey.get(key);
-      byKey.delete(key);
-      byKey.set(key, earlier?.onDelta && !ref.onDelta ? { ...ref, onDelta: true } : ref);
+      const host = evidence(ref);
+      if (host) {
+        byKey.delete(`${key}|`);
+        put(`${key}|${host}`, ref);
+      } else if (byKey.has(`${key}|d`)) put(`${key}|d`, withEvidence(ref, "d"));
+      else if (byKey.has(`${key}|g`)) put(`${key}|g`, withEvidence(ref, "g"));
+      else put(`${key}|`, ref);
     }
   }
   return [...byKey.values()].reverse();
 }
 
-/** Merge fresh results over earlier ones, retaining PRs and Delta routing evidence from prior windows. */
+/** Merge fresh results over earlier ones, retaining PRs and host evidence from prior windows. */
 export function mergePrs(fresh: readonly PrRef[], earlier: readonly PrRef[]): PrRef[] {
-  const earlierDelta = new Set(earlier.filter((ref) => ref.onDelta).map(keyOf));
+  const earlierEvidence = new Set(earlier.map((ref) => `${keyOf(ref)}|${evidence(ref)}`));
   const seen = new Set<string>();
   const merged = fresh.map((ref) => {
     const key = keyOf(ref);
+    let next = ref;
+    if (!evidence(ref)) {
+      if (earlierEvidence.has(`${key}|d`)) next = withEvidence(ref, "d");
+      else if (earlierEvidence.has(`${key}|g`)) next = withEvidence(ref, "g");
+    }
     seen.add(key);
-    return !ref.onDelta && earlierDelta.has(key) ? { ...ref, onDelta: true } : ref;
+    seen.add(`${key}|${evidence(next)}`);
+    return next;
   });
-  return [...merged, ...earlier.filter((ref) => !seen.has(keyOf(ref)))];
+  // Earlier shorthand is the same PR as any fresh entry; an earlier link stays unless the same host is fresh.
+  return [...merged, ...earlier.filter((ref) => !seen.has(evidence(ref) ? `${keyOf(ref)}|${evidence(ref)}` : keyOf(ref)))];
+}
+
+/** Whether two PR lists are the same PRs, in the same order, with the same host evidence. */
+export function prsEqual(a: readonly PrRef[], b: readonly PrRef[]): boolean {
+  return a.length === b.length && a.every((ref, index) => {
+    const other = b[index]!;
+    return ref.owner === other.owner && ref.repo === other.repo && ref.number === other.number
+      && Boolean(ref.onDelta) === Boolean(other.onDelta) && Boolean(ref.onGitHub) === Boolean(other.onGitHub);
+  });
 }
 
 export const prLabel = (ref: PrRef) => `${ref.owner}/${ref.repo}#${ref.number}`;
@@ -106,11 +184,11 @@ export function prUrl(ref: PrRef): string {
 }
 
 /**
- * Text of every chat message in a timeline response, oldest first. Walks nested
- * rows (a turn's intermediate assistant messages live under `children`).
+ * Every chat message in a timeline response, oldest first. Walks nested rows
+ * (a turn's intermediate assistant messages live under `children`).
  */
-export function conversationTexts(rows: unknown): string[] {
-  const texts: string[] = [];
+export function conversationMessages(rows: unknown): ConversationMessage[] {
+  const messages: ConversationMessage[] = [];
   const walk = (value: unknown) => {
     if (Array.isArray(value)) {
       for (const item of value) walk(item);
@@ -118,9 +196,14 @@ export function conversationTexts(rows: unknown): string[] {
     }
     if (value === null || typeof value !== "object") return;
     const row = value as Record<string, unknown>;
-    if (row.kind === "conversation" && typeof row.text === "string") texts.push(row.text);
+    if (row.kind === "conversation" && typeof row.text === "string") {
+      messages.push({ text: row.text, createdAt: typeof row.createdAt === "number" ? row.createdAt : undefined });
+    }
     if (Array.isArray(row.children)) walk(row.children);
   };
   walk(rows);
-  return texts;
+  return messages;
 }
+
+/** Text of every chat message in a timeline response, oldest first. */
+export const conversationTexts = (rows: unknown): string[] => conversationMessages(rows).map((message) => message.text);

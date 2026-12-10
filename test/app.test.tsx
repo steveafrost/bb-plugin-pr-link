@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -12,7 +13,8 @@ import {
   type PluginThreadActionTarget,
 } from "@get-bb/plugin-sdk/app";
 import { loadPluginApp, renderSlot, type CapturedPluginApp, type RenderSlotOptions } from "@get-bb/plugin-sdk/testing/app";
-import app, { findMenuAnchor, menuPlacement, resetPrLinkMenuForTests, resetPrLinkThreadsForTests } from "../app";
+import app, { findMenuAnchor, menuPlacement, resetPrLinkMenuForTests, resetPrLinkThreadsForTests, resolveMenuAnchor } from "../app";
+import type { PrRef } from "../prs";
 
 // Every test forbids the sidebar hook, including when a visible thread is absent from the sidebar.
 vi.mock(import("@get-bb/plugin-sdk/app"), async (importOriginal) => {
@@ -49,6 +51,9 @@ afterEach(() => {
   resetPrLinkThreadsForTests();
   vi.mocked(useSdk).mockReset();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  dataSnapshots.length = 0;
 });
 
 type TimelineInput = Parameters<PluginBrowserBbSdk["threads"]["timeline"]>[0];
@@ -61,23 +66,51 @@ function watchedThread(id: string, archivedAt: number | null = null) {
   return { id, archivedAt, status: "idle", updatedAt: 1 } as ExperimentalThread;
 }
 
-type HeaderProps = PluginThreadActionDataInput & { showOverlay?: boolean };
+type HeaderProps = PluginThreadActionDataInput & {
+  showOverlay?: boolean;
+  /** Render the action as an item of a host popup, behind a Commit split button. */
+  secondary?: boolean;
+  /** Put the header in this split pane, beside a focused pane whose header has the same label. */
+  paneId?: string;
+};
 
-function TestHeader({ threadIds, experimental_threads }: HeaderProps) {
+/** The slot data of every render, to see what the store broadcasts. */
+const dataSnapshots: ReadonlyMap<string, readonly PrRef[]>[] = [];
+
+function TestHeader({ threadIds, experimental_threads, secondary, paneId }: HeaderProps) {
   const slot = registered.threadActions[0];
   const data = slot.useData?.({ threadIds, experimental_threads });
+  dataSnapshots.push(data as ReadonlyMap<string, readonly PrRef[]>);
   const sdk = useSdk();
   const navigate = useBbNavigate();
   const panel = experimental_useAppPanel();
   const threadRequests = experimental_useThreadRequests();
   const thread = experimental_threads.find(({ id }) => id === target.id) ?? target;
   const action = slot.item({ thread, data, sdk, navigate, panel, threadRequests, composer: null });
+  const button = action && <button title={action.detail} onClick={() => void action.run({ requestRename: vi.fn() })}>{action.label}</button>;
+  if (secondary) {
+    return (
+      <>
+        <header>
+          <span data-thread-header-responsive-action="">
+            <button>Commit</button>
+            <button aria-haspopup="menu" aria-label="More actions" />
+          </span>
+        </header>
+        <div data-host-popup="">{button}</div>
+      </>
+    );
+  }
+  const header = <header><span data-thread-header-responsive-action="">{button}</span></header>;
+  if (!paneId) return header;
   return (
-    <header>
-      <span data-thread-header-responsive-action="">
-        {action && <button title={action.detail} onClick={() => void action.run({ requestRename: vi.fn() })}>{action.label}</button>}
-      </span>
-    </header>
+    <>
+      <div data-split-pane-id={paneId}>{header}</div>
+      <div data-split-pane-id="other-pane" data-focused="true">
+        <header><span data-thread-header-responsive-action=""><button data-decoy="">{action?.label}</button></span></header>
+      </div>
+      <div data-split-pane-id="side-panel" data-focused="true"><button>Side panel</button></div>
+    </>
   );
 }
 
@@ -315,6 +348,451 @@ describe("PR Link header action", () => {
   });
 });
 
+const css = readFileSync("app.css", "utf8");
+const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[.[\]="]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
+
+describe("PR Link menu", () => {
+  async function openMenu(options: RenderSlotOptions = {}, header: Partial<HeaderProps> = {}, read = vi.fn(async () => timeline(third, github, delta))) {
+    const view = mount(read, options, header);
+    const button = await screen.findByRole("button", { name: "PRs (3)" });
+    setHeaderGeometry(button);
+    fireEvent.click(button);
+    return { view, button, read, menu: screen.getByRole("menu"), items: screen.getAllByRole("menuitem") };
+  }
+
+  it("anchors in the thread's own pane, not in another focused pane or the side panel", async () => {
+    const panes = [
+      { paneId: "pane-a", isFocused: false, threadId: target.id, rect: { x: 0, y: 0, width: 1, height: 1 } },
+      { paneId: "other-pane", isFocused: true, threadId: "thread-b", rect: { x: 0, y: 0, width: 1, height: 1 } },
+    ];
+    mount(async () => timeline(github, delta), { sidebarSplitLayout: { panes } }, { paneId: "pane-a" });
+    const button = (await screen.findAllByRole("button", { name: "PRs (2)" })).find((element) => !("decoy" in element.dataset))!;
+    stubRect(button.closest("header")!, 0, 0, 500, 46);
+    stubRect(button, 400, 6, 72, 28);
+    const decoy = document.querySelector<HTMLElement>("[data-decoy]")!;
+    stubRect(decoy.closest("header")!, 500, 0, 524, 46);
+    stubRect(decoy, 900, 6, 72, 28);
+
+    fireEvent.click(button);
+    expect(screen.getByRole("menu").style.left).toBe("172px");
+  });
+
+  it("hangs from the popup trigger of a split button and closes on a press of either half", async () => {
+    mount(async () => timeline(third, github, delta), {}, { secondary: true });
+    const button = await screen.findByRole("button", { name: "PRs (3)" });
+    const commit = screen.getByRole("button", { name: "Commit" });
+    const chevron = screen.getByRole("button", { name: "More actions" });
+    stubRect(commit.closest("header")!, 0, 0, 1_024, 46);
+    stubRect(chevron, 980, 8, 20, 28);
+    fireEvent.click(button);
+    const menu = screen.getByRole("menu");
+    expect(menu.parentElement?.dataset.anchored).toBe("true");
+    expect(menu.style.left).toBe("700px");
+    expect(menu.style.getPropertyValue("--pr-link-caret-left")).toBe("286px");
+
+    fireEvent.pointerDown(commit);
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(button);
+    fireEvent.pointerDown(chevron);
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    // BB's popup gives focus back to its trigger as it closes. That must not dismiss the menu.
+    fireEvent.click(button);
+    act(() => { chevron.focus(); });
+    expect(document.activeElement).toBe(screen.getAllByRole("menuitem")[0]);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(chevron);
+  });
+
+  it("stays below the host's dialogs and command palette", () => {
+    expect(rule(".pr-link-overlay")).toContain("z-index: 50;");
+    expect(css).not.toContain("z-index: 60");
+  });
+
+  it("gives way when focus moves to another control or the window loses focus", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+    const { button, items } = await openMenu();
+    // Focus is in the menu in the same task as the click, before a frame runs.
+    expect(frames).toHaveLength(1);
+    expect(document.activeElement).toBe(items[0]);
+
+    const outside = screen.getByRole("button", { name: "Outside" });
+    act(() => { outside.focus(); });
+    expect(screen.queryByRole("menu")).toBeNull();
+    act(() => { frames[0]!(0); });
+    expect(document.activeElement).toBe(outside);
+
+    fireEvent.click(button);
+    fireEvent(window, new Event("blur"));
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("takes focus back in the next frame only from the page itself", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+    const { items } = await openMenu();
+    act(() => { items[0].blur(); });
+    expect(document.activeElement).toBe(document.body);
+    act(() => { frames[0]!(0); });
+    expect(document.activeElement).toBe(items[0]);
+  });
+
+  it("leaves app shortcuts and keys typed elsewhere alone", async () => {
+    const { items, button } = await openMenu();
+    for (const modifier of ["metaKey", "ctrlKey", "altKey"] as const) {
+      for (const key of ["ArrowDown", "k", "Escape", " "]) {
+        expect(fireEvent.keyDown(items[0], { key, [modifier]: true })).toBe(true);
+      }
+    }
+    expect(screen.getByRole("menu")).toBeTruthy();
+    expect(document.activeElement).toBe(items[0]);
+
+    // The direct trigger keeps the menu open when it has focus, and its keys are its own.
+    act(() => { button.focus(); });
+    act(() => { button.focus(); });
+    expect(document.activeElement).toBe(items[0]);
+    vi.spyOn(document, "activeElement", "get").mockReturnValue(screen.getByRole("button", { name: "Outside" }));
+    expect(fireEvent.keyDown(document.body, { key: "ArrowDown" })).toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: "Escape" })).toBe(true);
+    expect(screen.getByRole("menu")).toBeTruthy();
+  });
+
+  it("activates the focused item with Space", async () => {
+    const { view, items } = await openMenu();
+    fireEvent.keyDown(items[0], { key: "ArrowDown" });
+    expect(fireEvent.keyDown(items[1], { key: " " })).toBe(false);
+    expect(view.inspection.navigateCalls).toEqual([{ method: "openUrl", url: github }]);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("follows the anchor when the layout moves it, and closes when the anchor goes away", async () => {
+    const observers: { callback: () => void; targets: Element[]; disconnected: boolean }[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      private readonly record: (typeof observers)[number];
+      constructor(callback: () => void) {
+        this.record = { callback, targets: [], disconnected: false };
+        observers.push(this.record);
+      }
+      observe(element: Element) { this.record.targets.push(element); }
+      disconnect() { this.record.disconnected = true; }
+    });
+    const viewport = new EventTarget();
+    vi.stubGlobal("visualViewport", viewport);
+    const { button, menu, items } = await openMenu();
+    expect(observers).toHaveLength(1);
+    expect(observers[0]!.targets).toEqual([button, button.closest("header")]);
+    expect(menu.style.left).toBe("626px");
+    fireEvent.keyDown(items[0], { key: "ArrowDown" });
+
+    // The side panel opens: the button moves left with no window resize.
+    stubRect(button, 554, 6, 72, 28);
+    act(() => { observers[0]!.callback(); });
+    expect(menu.style.left).toBe("326px");
+    expect(menu.style.getPropertyValue("--pr-link-caret-left")).toBe("264px");
+    // The menu was not rebuilt: same observer, and focus stays where the user put it.
+    expect(observers).toHaveLength(1);
+    expect(document.activeElement).toBe(items[1]);
+
+    stubRect(button, 654, 6, 72, 28);
+    act(() => { viewport.dispatchEvent(new Event("resize")); });
+    expect(menu.style.left).toBe("426px");
+
+    stubRect(button, 754, 6, 72, 28);
+    fireEvent.scroll(menu.querySelector(".pr-link-menu-items")!);
+    expect(menu.style.left).toBe("426px");
+    fireEvent.scroll(document.body);
+    expect(menu.style.left).toBe("526px");
+
+    // Too little room below the header: no place to hang the menu.
+    stubRect(button, 754, 740, 72, 28);
+    act(() => { observers[0]!.callback(); });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(observers[0]!.disconnected).toBe(true);
+
+    stubRect(button, 754, 6, 72, 28);
+    fireEvent.click(button);
+    expect(observers).toHaveLength(2);
+    vi.spyOn(button, "isConnected", "get").mockReturnValue(false);
+    fireEvent.scroll(document.body);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("keeps the PR number whole and shortens only the repo name", async () => {
+    const urls = [1, 2, 3].map((number) => `https://github.com/steveafrost/bb-plugin-pr-link/pull/${number}`);
+    const { items } = await openMenu({}, {}, vi.fn(async () => timeline(...urls)));
+    expect(items.map((item) => [
+      item.title,
+      item.textContent,
+      item.querySelector(".pr-link-item-label > .pr-link-item-repo")?.textContent,
+      item.querySelector(".pr-link-item-label > .pr-link-item-number")?.textContent,
+    ])).toEqual([3, 2, 1].map((number) => [
+      `steveafrost/bb-plugin-pr-link#${number}`, `steveafrost/bb-plugin-pr-link#${number}GitHub`, "steveafrost/bb-plugin-pr-link", `#${number}`,
+    ]));
+    expect(rule(".pr-link-item-label")).toBe(" display: flex; flex: 1; min-width: 0; align-items: baseline; ");
+    expect(rule(".pr-link-item-repo")).toBe(" min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; ");
+    expect(rule(".pr-link-item-number")).toBe(" flex: none; white-space: nowrap; ");
+  });
+
+  it("shows the thread's PRs as they change, and closes when its PRs go away", async () => {
+    const fourth = "https://github.com/acme/docs/pull/9";
+    const { view, read, items } = await openMenu();
+    read.mockResolvedValue(timeline(fourth));
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+
+    expect(screen.getByRole("button", { name: "PRs (4)" })).toBeTruthy();
+    const live = screen.getAllByRole("menuitem");
+    expect(live.map((item) => item.getAttribute("href"))).toEqual([fourth, delta, github, third]);
+    // Keys use the rows on screen, not the rows the menu opened with.
+    expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(items[0], { key: "Home" });
+    expect(document.activeElement).toBe(live[0]);
+    fireEvent.keyDown(live[0], { key: "ArrowUp" });
+    expect(document.activeElement).toBe(live[3]);
+
+    // A new SDK starts a new store, which has no PRs for the thread yet.
+    const sdkHook = vi.mocked(useSdk);
+    const original = sdkHook.mock.results.at(-1)?.value as PluginBrowserBbSdk;
+    sdkHook.mockReturnValue({ ...original, threads: { ...original.threads, timeline: () => new Promise<Timeline>(() => {}) } });
+    view.update();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("lists a PR linked on both hosts as two rows", async () => {
+    const onGitHub = "https://github.com/shopify-playground/bb-marketplace/pull/139";
+    const onDelta = "https://delta.shopify.io/shopify-playground/bb-marketplace/pull/139";
+    const errors = vi.spyOn(console, "error");
+    mount(async () => timeline(onGitHub, onDelta));
+    fireEvent.click(await screen.findByRole("button", { name: "PRs (2)" }));
+    expect(screen.getAllByRole("menuitem").map((item) => [item.textContent, item.getAttribute("href")])).toEqual([
+      ["shopify-playground/bb-marketplace#139Delta", onDelta],
+      ["shopify-playground/bb-marketplace#139GitHub", onGitHub],
+    ]);
+    expect(errors).not.toHaveBeenCalled();
+  });
+});
+
+describe("PR Link timeline reads", () => {
+  const page = (cursor: number | null, ...texts: string[]) => ({
+    ...timeline(...texts),
+    timelinePage: { olderCursor: cursor === null ? null : { anchorId: `anchor-${cursor}`, anchorSeq: cursor } },
+  }) as Timeline;
+  const pr = (number: number) => `https://github.com/acme/app/pull/${number}`;
+  const flush = () => act(async () => { await Promise.resolve(); });
+
+  it("defers content and pages back through older turns on the first read only", async () => {
+    const read = vi.fn(async ({ beforeAnchorSeq }: TimelineInput) => {
+      if (beforeAnchorSeq === undefined) return page(300, pr(5), "https://delta.shopify.io/acme/app/pull/1");
+      if (beforeAnchorSeq === "300") return page(200, "acme/app#1", pr(3));
+      return page(null, pr(2), pr(3));
+    });
+    const view = mount(read);
+    const button = await screen.findByRole("button", { name: "PRs (4)" });
+    const latest = { threadId: target.id, includeNestedRows: "true", segmentLimit: "100", deferContent: "true", signal: expect.any(AbortSignal) };
+    expect(read.mock.calls.map(([input]) => input)).toEqual([
+      latest,
+      { ...latest, beforeAnchorSeq: "300", beforeAnchorId: "anchor-300" },
+      { ...latest, beforeAnchorSeq: "200", beforeAnchorId: "anchor-200" },
+    ]);
+    // Newest mention first across pages, and the Delta link in the newest page outranks older shorthand.
+    fireEvent.click(button);
+    expect(screen.getAllByRole("menuitem").map((item) => item.getAttribute("href"))).toEqual([
+      "https://delta.shopify.io/acme/app/pull/1", pr(5), pr(3), pr(2),
+    ]);
+
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(read.mock.calls[3]![0]).toEqual(latest);
+  });
+
+  it("reads five pages at most and stops when the thread goes away", async () => {
+    let seq = 1_000;
+    const read = vi.fn(async (_input: TimelineInput) => page(--seq, pr(seq)));
+    const view = mount(read);
+    expect(await screen.findByRole("button", { name: "PRs (5)" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(5);
+
+    view.update({ threadIds: [], experimental_threads: [] });
+    read.mockClear();
+    const pending: ((result: Timeline) => void)[] = [];
+    read.mockImplementation(() => new Promise<Timeline>((resolve) => { pending.push(resolve); }));
+    view.update({ threadIds: [target.id], experimental_threads: [target] });
+    expect(read).toHaveBeenCalledTimes(1);
+    view.update({ threadIds: [], experimental_threads: [] });
+    await act(async () => { pending[0]!(page(1, pr(1))); });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a failed read twice with backoff, then reads again on the next change", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(async (_input: TimelineInput): Promise<Timeline> => { throw new Error("offline"); });
+    const view = mount(read, {}, { showOverlay: false });
+    await flush();
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_999); });
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+    expect(read).toHaveBeenCalledTimes(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(3);
+
+    // It never loaded, so the same target is reason enough to read again.
+    read.mockResolvedValue(timeline(github));
+    await act(async () => { view.update({ experimental_threads: [{ ...target }] }); });
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
+    await act(async () => { view.update({ experimental_threads: [{ ...target }] }); });
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("recovers on a retry, and a failed refresh does not use up its trigger", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(async (_input: TimelineInput) => timeline(github));
+    const view = mount(read, {}, { showOverlay: false });
+    await flush();
+    expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
+
+    read.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(timeline(delta));
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    // The retry stands for the change that failed: the same status is not a new one.
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(read).toHaveBeenCalledTimes(3);
+
+    // With the retries spent, the status that failed still counts as a change the next time it is seen.
+    read.mockRejectedValue(new Error("offline"));
+    await act(async () => { view.update({ experimental_threads: [target] }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(6);
+    read.mockResolvedValue(timeline(third));
+    await act(async () => { view.update({ experimental_threads: [{ ...target }] }); });
+    expect(read).toHaveBeenCalledTimes(7);
+    expect(screen.getByRole("button", { name: "PRs (3)" })).toBeTruthy();
+  });
+
+  it("drops a pending retry when a newer read starts", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(async (_input: TimelineInput) => timeline(github));
+    const view = mount(read, {}, { showOverlay: false });
+    await flush();
+    read.mockRejectedValueOnce(new Error("offline"));
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(read).toHaveBeenCalledTimes(2);
+    await view.behavior.setRealtimeConnectionState("reconnecting");
+    await view.behavior.setRealtimeConnectionState("connected");
+    expect(read).toHaveBeenCalledTimes(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops a pending retry when the thread leaves or the plugin unmounts", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(async (_input: TimelineInput): Promise<Timeline> => { throw new Error("offline"); });
+    const view = mount(read, {}, { showOverlay: false });
+    await flush();
+    view.update({ threadIds: [], experimental_threads: [] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(1);
+
+    view.update({ threadIds: [target.id], experimental_threads: [target] });
+    await flush();
+    expect(read).toHaveBeenCalledTimes(2);
+    view.lifecycle.unmount();
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads shown threads again when the connection comes back", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(async (_input: TimelineInput): Promise<Timeline> => { throw new Error("offline"); });
+    const view = mount(read, {}, { showOverlay: false });
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(3);
+
+    await view.behavior.setRealtimeConnectionState("reconnecting");
+    expect(read).toHaveBeenCalledTimes(3);
+    read.mockRejectedValueOnce(new Error("still offline")).mockResolvedValue(timeline(github));
+    await view.behavior.setRealtimeConnectionState("connected");
+    expect(read).toHaveBeenCalledTimes(4);
+    // The retry count started over.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(read).toHaveBeenCalledTimes(5);
+    expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
+  });
+
+  it("does not broadcast an unchanged or empty result", async () => {
+    const read = vi.fn(async () => timeline("no pull requests here"));
+    const view = mount(read, {}, { showOverlay: false });
+    await flush();
+    expect(dataSnapshots.at(-1)?.size).toBe(0);
+    expect(new Set(dataSnapshots).size).toBe(1);
+
+    read.mockResolvedValue(timeline(github));
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    const loaded = dataSnapshots.at(-1)!;
+    expect(loaded.get(target.id)).toHaveLength(1);
+    await act(async () => { view.update({ experimental_threads: [target] }); });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(dataSnapshots.at(-1)).toBe(loaded);
+  });
+
+  it("keeps the PRs of at most 64 threads that are no longer shown", async () => {
+    const ids = Array.from({ length: 70 }, (_, index) => `thread-${index}`);
+    const read = vi.fn(async ({ threadId }: TimelineInput) => (threadId === "thread-3" ? timeline("nothing") : timeline(github)));
+    const view = mount(read, {}, { threadIds: ids, experimental_threads: [], showOverlay: false });
+    await flush();
+    expect(dataSnapshots.at(-1)?.size).toBe(69);
+
+    // thread-0 was shown most recently, so it outlives threads that left earlier.
+    await act(async () => { view.update({ threadIds: ["thread-0", target.id] }); });
+    await act(async () => { view.update({ threadIds: [target.id] }); });
+    const kept = [...dataSnapshots.at(-1)!.keys()];
+    expect(kept).toHaveLength(65);
+    expect(kept).toContain(target.id);
+    expect(kept).toContain("thread-0");
+    expect(kept).not.toContain("thread-1");
+    expect(kept).toContain("thread-69");
+  });
+
+  it("reads again when an archived thread updated after its first read started", async () => {
+    const thread = watchedThread(target.id, 1);
+    const state: ExperimentalThreadState = { status: "loading", thread: null };
+    const read = vi.fn(async () => timeline(github));
+    const view = mount(read, { threads: { [target.id]: state } }, { experimental_threads: [] });
+    expect(await screen.findByRole("button", { name: "PR #42" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(1);
+
+    // A turn ended between the read and the lookup: the read can have missed it.
+    thread.updatedAt = Date.now() + 60_000;
+    Object.assign(state, { status: "ready", thread });
+    read.mockResolvedValue(timeline(delta));
+    view.update();
+    expect(await screen.findByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(2);
+    view.update();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("routes bb-marketplace shorthand by when the message was sent", async () => {
+    const rows = [
+      { kind: "conversation", text: "shopify-playground/bb-marketplace#132", createdAt: Date.UTC(2026, 11, 6) },
+      { kind: "turn", children: [{ kind: "conversation", text: "shopify-playground/bb-marketplace#139", createdAt: Date.UTC(2026, 11, 8) }] },
+    ];
+    mount(async () => ({ rows }) as unknown as Timeline);
+    fireEvent.click(await screen.findByRole("button", { name: "PRs (2)" }));
+    expect(screen.getAllByRole("menuitem").map((item) => item.getAttribute("href"))).toEqual([
+      "https://delta.shopify.io/shopify-playground/bb-marketplace/pull/139",
+      "https://github.com/shopify-playground/bb-marketplace/pull/132",
+    ]);
+  });
+});
+
 describe("menu anchoring", () => {
   function fixture(html: string) {
     const root = document.createElement("div");
@@ -350,6 +828,69 @@ describe("menu anchoring", () => {
       expect(findMenuAnchor(document, "PRs (2)")).toBe(split);
       expect(menuPlacement(findMenuAnchor(document, "PRs (2)"), 1024, 768))
         .toEqual({ top: 49, left: 716, width: 300, caretLeft: 286 });
+    } finally { root.remove(); }
+  });
+
+  it("skips a focused side panel, which is a split pane with no thread header", () => {
+    const root = fixture(`
+      <div data-split-pane-id="thread"><header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header></div>
+      <div data-split-pane-id="side" data-focused="true"><div>Files</div></div>`);
+    try {
+      const button = root.querySelector("button")!;
+      expect(findMenuAnchor(document, "PRs (2)")).toBe(button);
+      expect(findMenuAnchor(document, "PRs (2)", "side")).toBe(button);
+      expect(findMenuAnchor(document, "PRs (2)", "thread")).toBe(button);
+      expect(resolveMenuAnchor(document, "PRs (2)", null)).toEqual({ anchor: button, toggleTarget: button });
+    } finally { root.remove(); }
+  });
+
+  it("uses the named pane over the focused one, unless it is hidden or has no header", () => {
+    const root = fixture(`
+      <div data-split-pane-id='a"]'><header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header></div>
+      <div data-split-pane-id="b" data-focused="true"><header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header></div>
+      <div data-split-pane-id="c" aria-hidden="true"><header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header></div>`);
+    try {
+      const [first, second] = Array.from(root.querySelectorAll("button"));
+      expect(findMenuAnchor(document, "PRs (2)", 'a"]')).toBe(first);
+      expect(findMenuAnchor(document, "PRs (2)", "b")).toBe(second);
+      expect(findMenuAnchor(document, "PRs (2)", "c")).toBe(second);
+      expect(findMenuAnchor(document, "PRs (2)", "missing")).toBe(second);
+      expect(findMenuAnchor(document, "PRs (2)")).toBe(second);
+    } finally { root.remove(); }
+  });
+
+  it("does not anchor to a focused header button that is not the action", () => {
+    const root = fixture(`<header><span data-thread-header-responsive-action>
+      <button>Open</button><button>PRs (2)</button>
+    </span><button aria-label="Thread actions"></button></header>`);
+    try {
+      const [open, action, threadActions] = Array.from(root.querySelectorAll("button"));
+      for (const focused of [open!, threadActions!]) {
+        focused.focus();
+        expect(resolveMenuAnchor(document, "PRs (2)")).toEqual({ anchor: action, toggleTarget: action });
+      }
+      action!.setAttribute("aria-label", "PRs (2)");
+      action!.textContent = "";
+      action!.focus();
+      expect(resolveMenuAnchor(document, "PRs (2)")).toEqual({ anchor: action, toggleTarget: action });
+    } finally { root.remove(); }
+  });
+
+  it("anchors a popup item to the split button's menu trigger, with no toggle target", () => {
+    const root = fixture(`<header><span data-thread-header-responsive-action>
+      <button>Commit</button><button aria-haspopup="menu" aria-label="More actions"></button>
+    </span><button aria-label="Thread actions"></button></header>`);
+    try {
+      const [commit, chevron, threadActions] = Array.from(root.querySelectorAll("button"));
+      commit!.focus();
+      expect(resolveMenuAnchor(document, "PRs (2)")).toEqual({ anchor: chevron, toggleTarget: null });
+      chevron!.remove();
+      expect(resolveMenuAnchor(document, "PRs (2)")).toEqual({ anchor: root.querySelector("span"), toggleTarget: null });
+      root.querySelector("span")!.remove();
+      threadActions!.focus();
+      expect(resolveMenuAnchor(document, "PRs (2)")).toEqual({ anchor: threadActions, toggleTarget: null });
+      threadActions!.remove();
+      expect(resolveMenuAnchor(document, "PRs (2)")).toEqual({ anchor: null, toggleTarget: null });
     } finally { root.remove(); }
   });
 
