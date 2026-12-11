@@ -273,7 +273,7 @@ describe("PR Link header action", () => {
     }
     expect(read).toHaveBeenCalledTimes(1);
     thread.updatedAt++;
-    read.mockResolvedValue(timeline(delta));
+    read.mockResolvedValue(timeline(github, delta));
     view.update();
     expect(await screen.findByRole("button", { name: "PRs (2)" })).toBeTruthy();
     expect(read).toHaveBeenCalledTimes(2);
@@ -332,7 +332,10 @@ describe("PR Link header action", () => {
     first.updatedAt++;
     view.update();
     expect(read).toHaveBeenCalledTimes(4);
-    await resolve(3, "acme/widgets#42");
+    // A window of a longer thread adds to what earlier windows found: shorthand keeps the Delta routing.
+    await act(async () => {
+      pending[3].resolve({ ...timeline("acme/widgets#42"), timelinePage: { olderCursor: { anchorId: "anchor", anchorSeq: 9 } } } as Timeline);
+    });
     await resolve(2, third);
     fireEvent.click(screen.getByRole("button", { name: "PR #42" }));
     expect(view.inspection.navigateCalls).toEqual([{ method: "openUrl", url: explicitDelta }]);
@@ -450,8 +453,9 @@ describe("PR Link menu", () => {
 
     // The direct trigger keeps the menu open when it has focus, and its keys are its own.
     act(() => { button.focus(); });
-    act(() => { button.focus(); });
-    expect(document.activeElement).toBe(items[0]);
+    expect(document.activeElement).toBe(button);
+    expect(fireEvent.keyDown(button, { key: "ArrowDown" })).toBe(true);
+    expect(document.activeElement).toBe(button);
     vi.spyOn(document, "activeElement", "get").mockReturnValue(screen.getByRole("button", { name: "Outside" }));
     expect(fireEvent.keyDown(document.body, { key: "ArrowDown" })).toBe(true);
     expect(fireEvent.keyDown(document.body, { key: "Escape" })).toBe(true);
@@ -518,6 +522,164 @@ describe("PR Link menu", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
+  it("closes when the header replaces the anchor with no change of size", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+    const { button } = await openMenu();
+    expect(frames).toHaveLength(1);
+
+    // Commit appears: a split button takes the action's place, and the header keeps its size.
+    const split = document.createElement("span");
+    split.innerHTML = '<button>Commit</button><button aria-haspopup="menu" aria-label="More actions"></button>';
+    await act(async () => {
+      button.replaceWith(split);
+      await Promise.resolve();
+    });
+    expect(button.isConnected).toBe(false);
+    // Many mutations, one frame.
+    expect(frames).toHaveLength(2);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    act(() => { frames[1]!(0); });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("follows the anchor when header siblings move it, once a frame, and drops a pending frame on close", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+    const cancel = vi.spyOn(window, "cancelAnimationFrame");
+    const { button, menu } = await openMenu();
+    const header = button.closest("header")!;
+    expect(menu.style.left).toBe("626px");
+
+    // A sibling arrives and its label changes: the button shifts left.
+    const sibling = document.createElement("button");
+    sibling.textContent = "Commit";
+    stubRect(button, 754, 6, 72, 28);
+    await act(async () => {
+      header.append(sibling);
+      sibling.setAttribute("data-state", "open");
+      sibling.firstChild!.nodeValue = "Commit (2)";
+      await Promise.resolve();
+    });
+    expect(frames).toHaveLength(2);
+    expect(menu.style.left).toBe("626px");
+    act(() => { frames[1]!(0); });
+    expect(menu.style.left).toBe("526px");
+
+    // A transition that ends with the button somewhere else.
+    stubRect(button, 654, 6, 72, 28);
+    fireEvent(header, new Event("transitionend", { bubbles: true }));
+    fireEvent(header, new Event("transitionend", { bubbles: true }));
+    expect(frames).toHaveLength(3);
+    act(() => { frames[2]!(0); });
+    expect(menu.style.left).toBe("426px");
+
+    // Closed with a frame pending: the frame is cancelled and the header is no longer observed.
+    fireEvent(header, new Event("transitionend", { bubbles: true }));
+    expect(frames).toHaveLength(4);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledWith(4);
+    sibling.remove();
+    fireEvent(header, new Event("transitionend", { bubbles: true }));
+    await act(async () => { await Promise.resolve(); });
+    expect(frames).toHaveLength(4);
+  });
+
+  it("uses the new anchor's place, not a moved one, when the menu opens again", async () => {
+    const observers: (() => void)[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { observers.push(callback); }
+      observe() {}
+      disconnect() {}
+    });
+    const { button, menu } = await openMenu();
+    stubRect(button, 554, 6, 72, 28);
+    act(() => { observers[0]!(); });
+    expect(menu.style.left).toBe("326px");
+
+    // Close, then open with the button somewhere else: nothing of the closed menu's moved place is left.
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    stubRect(button, 754, 6, 72, 28);
+    fireEvent.click(button);
+    expect(screen.getByRole("menu").style.left).toBe("526px");
+    fireEvent.click(button);
+    stubRect(button, 854, 6, 72, 28);
+    fireEvent.click(button);
+    expect(screen.getByRole("menu").style.left).toBe("626px");
+  });
+
+  it("leaves focus on the header button when a press on it closes the menu", async () => {
+    const { button, items } = await openMenu();
+    expect(document.activeElement).toBe(items[0]);
+
+    // A real press: pointerdown, mousedown (which moves focus to the button), click.
+    fireEvent.pointerDown(button);
+    act(() => { button.focus(); });
+    expect(document.activeElement).toBe(button);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    fireEvent.click(button);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(button);
+
+    // Activated from the keyboard, focus is on a menu item, which goes away with the menu.
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(screen.getAllByRole("menuitem")[0]);
+    fireEvent.click(button);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("opens a row through the host's opener, once, and leaves modified clicks to the link", async () => {
+    const { view, button, items } = await openMenu();
+    fireEvent.click(items[1]);
+    expect(view.inspection.navigateCalls).toEqual([{ method: "openUrl", url: github }]);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(button);
+
+    // A modified click is the browser's: no opener call, and the menu still closes.
+    for (const modifier of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+      fireEvent.click(button);
+      expect(fireEvent.click(screen.getAllByRole("menuitem")[0], modifier)).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    }
+    expect(view.inspection.navigateCalls).toHaveLength(1);
+  });
+
+  it("leaves the link to its own handling when the host's opener declines it", async () => {
+    const { view, items } = await openMenu({ openUrl: () => false });
+    // Not prevented: the menu asked the opener, then the link went on to its own handling, which asks again here.
+    expect(fireEvent.click(items[0])).toBe(true);
+    expect(view.inspection.navigateCalls).toEqual([{ method: "openUrl", url: delta }, { method: "openUrl", url: delta }]);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("renders in the body, after the host's drawer and popups at the same level", async () => {
+    const drawer = document.createElement("div");
+    drawer.className = "fixed inset-0 z-50";
+    document.body.append(drawer);
+    try {
+      const { menu } = await openMenu();
+      const overlay = menu.parentElement!;
+      expect(overlay.className).toBe("pr-link-overlay");
+      expect(overlay.parentElement).toBe(document.body);
+      expect(document.body.lastElementChild).toBe(overlay);
+      expect(drawer.compareDocumentPosition(overlay) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(document.querySelector(".pr-link-overlay")).toBeNull();
+    } finally { drawer.remove(); }
+  });
+
+  it("uses the centered overlay at the host's compact width", async () => {
+    vi.stubGlobal("innerWidth", 767);
+    mount(async () => timeline(github, delta));
+    const button = await screen.findByRole("button", { name: "PRs (2)" });
+    setHeaderGeometry(button);
+    fireEvent.click(button);
+    expect(screen.getByRole("menu").parentElement?.dataset.anchored).toBe("false");
+  });
+
   it("keeps the PR number whole and shortens only the repo name", async () => {
     const urls = [1, 2, 3].map((number) => `https://github.com/steveafrost/bb-plugin-pr-link/pull/${number}`);
     const { items } = await openMenu({}, {}, vi.fn(async () => timeline(...urls)));
@@ -537,7 +699,7 @@ describe("PR Link menu", () => {
   it("shows the thread's PRs as they change, and closes when its PRs go away", async () => {
     const fourth = "https://github.com/acme/docs/pull/9";
     const { view, read, items } = await openMenu();
-    read.mockResolvedValue(timeline(fourth));
+    read.mockResolvedValue(timeline(third, github, delta, fourth));
     await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
 
     expect(screen.getByRole("button", { name: "PRs (4)" })).toBeTruthy();
@@ -654,7 +816,7 @@ describe("PR Link timeline reads", () => {
     await flush();
     expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
 
-    read.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(timeline(delta));
+    read.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(timeline(github, delta));
     await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
     expect(read).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
@@ -670,7 +832,7 @@ describe("PR Link timeline reads", () => {
     await act(async () => { view.update({ experimental_threads: [target] }); });
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(read).toHaveBeenCalledTimes(6);
-    read.mockResolvedValue(timeline(third));
+    read.mockResolvedValue(timeline(github, delta, third));
     await act(async () => { view.update({ experimental_threads: [{ ...target }] }); });
     expect(read).toHaveBeenCalledTimes(7);
     expect(screen.getByRole("button", { name: "PRs (3)" })).toBeTruthy();
@@ -687,7 +849,8 @@ describe("PR Link timeline reads", () => {
     await view.behavior.setRealtimeConnectionState("reconnecting");
     await view.behavior.setRealtimeConnectionState("connected");
     expect(read).toHaveBeenCalledTimes(3);
-    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    // Past both retry delays, and short of the next read of a running thread.
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
     expect(read).toHaveBeenCalledTimes(3);
   });
 
@@ -771,12 +934,265 @@ describe("PR Link timeline reads", () => {
     // A turn ended between the read and the lookup: the read can have missed it.
     thread.updatedAt = Date.now() + 60_000;
     Object.assign(state, { status: "ready", thread });
-    read.mockResolvedValue(timeline(delta));
+    read.mockResolvedValue(timeline(github, delta));
     view.update();
     expect(await screen.findByRole("button", { name: "PRs (2)" })).toBeTruthy();
     expect(read).toHaveBeenCalledTimes(2);
     view.update();
     expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads again when a listed thread updated between its first read and its watcher", async () => {
+    const thread = watchedThread(target.id);
+    const state: ExperimentalThreadState = { status: "loading", thread: null };
+    const read = vi.fn(async () => timeline(github));
+    // The target gives the trigger a status and no timestamp before the watcher resolves.
+    const view = mount(read, { threads: { [target.id]: state } }, { experimental_threads: [target] });
+    expect(await screen.findByRole("button", { name: "PR #42" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(1);
+
+    thread.updatedAt = Date.now() + 60_000;
+    Object.assign(state, { status: "ready", thread });
+    read.mockResolvedValue(timeline(github, delta));
+    view.update();
+    expect(await screen.findByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(2);
+    view.update();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not read twice when the watcher reports a thread that was idle before the read", async () => {
+    const thread = { ...watchedThread(target.id), updatedAt: Date.now() - 60_000 } as ExperimentalThread;
+    const state: ExperimentalThreadState = { status: "loading", thread: null };
+    const read = vi.fn(async () => timeline(github));
+    const view = mount(read, { threads: { [target.id]: state } }, { experimental_threads: [target] });
+    expect(await screen.findByRole("button", { name: "PR #42" })).toBeTruthy();
+    Object.assign(state, { status: "ready", thread });
+    view.update();
+    await flush();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a mention that was edited or deleted once one page holds the whole thread", async () => {
+    const read = vi.fn(async () => page(null, github, third));
+    const view = mount(read);
+    const button = await screen.findByRole("button", { name: "PRs (2)" });
+    fireEvent.click(button);
+    expect(screen.getByRole("menu")).toBeTruthy();
+
+    read.mockResolvedValue(page(null, delta));
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(screen.getByRole("button", { name: "PR #2500000" })).toBeTruthy();
+    expect(dataSnapshots.at(-1)?.get(target.id)).toHaveLength(1);
+
+    // The same PRs again: no new snapshot.
+    const single = dataSnapshots.at(-1);
+    await act(async () => { view.update({ experimental_threads: [target] }); });
+    expect(dataSnapshots.at(-1)).toBe(single);
+
+    // Every mention is gone: so are the button, the menu and the thread's entry.
+    fireEvent.click(screen.getByRole("button", { name: "PR #2500000" }));
+    read.mockResolvedValue(page(null, "no links left"));
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(screen.queryByRole("button", { name: /PR/ })).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(dataSnapshots.at(-1)?.has(target.id)).toBe(false);
+  });
+
+  it("keeps earlier PRs when the latest page is only a window of the thread", async () => {
+    let older = true;
+    const read = vi.fn(async ({ beforeAnchorSeq }: TimelineInput) => {
+      if (beforeAnchorSeq !== undefined) return page(null, pr(1));
+      return older ? page(300, pr(2)) : page(300, pr(3));
+    });
+    const view = mount(read, {}, { showOverlay: false });
+    expect(await screen.findByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    older = false;
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(dataSnapshots.at(-1)?.get(target.id)?.map(({ number }) => number)).toEqual([3, 2, 1]);
+  });
+
+  it("shows the latest page's PRs before the older pages arrive, and keeps them when an older page fails", async () => {
+    vi.useFakeTimers();
+    const olderPages: { resolve: (result: Timeline) => void; reject: (error: Error) => void }[] = [];
+    const read = vi.fn(({ beforeAnchorSeq }: TimelineInput) => {
+      if (beforeAnchorSeq === undefined) return Promise.resolve(page(300, pr(5)));
+      return new Promise<Timeline>((resolve, reject) => { olderPages.push({ resolve, reject }); });
+    });
+    mount(read, {}, { showOverlay: false });
+    await flush();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "PR #5" })).toBeTruthy();
+
+    await act(async () => { olderPages[0]!.reject(new Error("offline")); });
+    expect(screen.getByRole("button", { name: "PR #5" })).toBeTruthy();
+    // The retry reads the latest page again, then finishes the older pages.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(read).toHaveBeenCalledTimes(4);
+    await act(async () => { olderPages[1]!.resolve(page(200, pr(4))); });
+    expect(screen.getByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    await act(async () => { olderPages[2]!.resolve(page(null, pr(3))); });
+    expect(screen.getByRole("button", { name: "PRs (3)" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(5);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(5);
+  });
+
+  it("reads one page when a thread whose older pages were read is shown again", async () => {
+    const read = vi.fn(async ({ beforeAnchorSeq }: TimelineInput) => (
+      beforeAnchorSeq === undefined ? page(300, pr(5)) : page(null, pr(4))
+    ));
+    const view = mount(read, {}, { showOverlay: false });
+    expect(await screen.findByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(2);
+
+    for (let visit = 1; visit <= 2; visit++) {
+      view.update({ threadIds: [], experimental_threads: [] });
+      await act(async () => { view.update({ threadIds: [target.id], experimental_threads: [target] }); });
+      expect(read).toHaveBeenCalledTimes(2 + visit);
+      expect(read.mock.calls.at(-1)![0].beforeAnchorSeq).toBeUndefined();
+      expect(screen.getByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    }
+  });
+
+  it("pages back again for a thread whose PRs were dropped while it was hidden", async () => {
+    const read = vi.fn(async ({ beforeAnchorSeq }: TimelineInput) => (
+      beforeAnchorSeq === undefined ? page(300, "nothing") : page(null, "nothing older")
+    ));
+    const view = mount(read, {}, { showOverlay: false });
+    await flush();
+    expect(read).toHaveBeenCalledTimes(2);
+    view.update({ threadIds: [], experimental_threads: [] });
+    await act(async () => { view.update({ threadIds: [target.id], experimental_threads: [target] }); });
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not read again on the first connection", async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    const pending: ((result: Timeline) => void)[] = [];
+    const read = vi.fn(({ signal }: TimelineInput) => new Promise<Timeline>((resolve) => {
+      signals.push(signal);
+      pending.push(resolve);
+    }));
+    const view = mount(read, { realtimeConnectionState: "connecting" }, { showOverlay: false });
+    expect(read).toHaveBeenCalledTimes(1);
+    await view.behavior.setRealtimeConnectionState("connected");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+    await act(async () => { pending[0]!(timeline(github)); });
+    expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
+
+    // A real return still reads again.
+    await view.behavior.setRealtimeConnectionState("reconnecting");
+    await view.behavior.setRealtimeConnectionState("connected");
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the backoff of a failed refresh when an unrelated update arrives", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(async (_input: TimelineInput) => timeline(github));
+    const view = mount(read, {}, { showOverlay: false });
+    await flush();
+    read.mockRejectedValue(new Error("500"));
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(read).toHaveBeenCalledTimes(2);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active", isUnread: true }] }); });
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_900); });
+    expect(read).toHaveBeenCalledTimes(3);
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(read).toHaveBeenCalledTimes(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+    expect(read).toHaveBeenCalledTimes(4);
+
+    // Out of retries: the status that failed counts as a change again.
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(4);
+    read.mockResolvedValue(timeline(github, delta));
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "active", isUnread: false }] }); });
+    expect(read).toHaveBeenCalledTimes(5);
+    expect(screen.getByRole("button", { name: "PRs (2)" })).toBeTruthy();
+  });
+
+  it("reads a watched thread again after its retries ran out", async () => {
+    vi.useFakeTimers();
+    const thread = watchedThread(target.id);
+    const read = vi.fn(async (_input: TimelineInput): Promise<Timeline> => { throw new Error("offline"); });
+    const view = mount(read, { threads: { [target.id]: { status: "ready", thread } } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole("button", { name: /PR/ })).toBeNull();
+
+    // The watcher has nothing new to report. The next reconcile starts the read.
+    read.mockResolvedValue(timeline(github));
+    await act(async () => { view.update({ experimental_threads: [{ ...target }] }); });
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(screen.getByRole("button", { name: "PR #42" })).toBeTruthy();
+    await act(async () => { view.update({ experimental_threads: [{ ...target }] }); });
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("reads a shown thread every 30 seconds while its turn runs", async () => {
+    vi.useFakeTimers();
+    const read = vi.fn(async (_input: TimelineInput) => timeline(github));
+    const view = mount(read, {}, { experimental_threads: [{ ...target, status: "active" }], showOverlay: false });
+    await flush();
+    expect(read).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(29_999); });
+    expect(read).toHaveBeenCalledTimes(1);
+    // A PR opened in the middle of the turn shows up with no status change.
+    read.mockResolvedValue(timeline(github, delta));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read.mock.calls[1]![0].beforeAnchorSeq).toBeUndefined();
+    expect(screen.getByRole("button", { name: "PRs (2)" })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(read).toHaveBeenCalledTimes(3);
+
+    // Idle: the status change reads once, and the timer stops.
+    await act(async () => { view.update({ experimental_threads: [target] }); });
+    expect(read).toHaveBeenCalledTimes(4);
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(read).toHaveBeenCalledTimes(4);
+
+    // An error is a resting state too.
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "error" }] }); });
+    expect(read).toHaveBeenCalledTimes(5);
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(read).toHaveBeenCalledTimes(5);
+
+    // Hidden, then unmounted, with a timer pending.
+    await act(async () => { view.update({ experimental_threads: [{ ...target, status: "starting" }] }); });
+    expect(read).toHaveBeenCalledTimes(6);
+    view.update({ threadIds: [], experimental_threads: [] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(read).toHaveBeenCalledTimes(6);
+    await act(async () => { view.update({ threadIds: [target.id], experimental_threads: [{ ...target, status: "active" }] }); });
+    expect(read).toHaveBeenCalledTimes(7);
+    view.lifecycle.unmount();
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(read).toHaveBeenCalledTimes(7);
+  });
+
+  it("does not poll an idle thread, and a watched thread polls by its own status", async () => {
+    vi.useFakeTimers();
+    const thread = { ...watchedThread(target.id), status: "active" } as ExperimentalThread;
+    const read = vi.fn(async (_input: TimelineInput) => timeline(github));
+    // The target is stale: the watcher knows the thread is running.
+    const view = mount(read, { threads: { [target.id]: { status: "ready", thread } } });
+    await flush();
+    const first = read.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(read).toHaveBeenCalledTimes(first + 1);
+
+    Object.assign(thread, { status: "idle", updatedAt: 2 });
+    await act(async () => { view.update(); });
+    expect(read).toHaveBeenCalledTimes(first + 2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(read).toHaveBeenCalledTimes(first + 2);
   });
 
   it("routes bb-marketplace shorthand by when the message was sent", async () => {
@@ -844,6 +1260,33 @@ describe("menu anchoring", () => {
     } finally { root.remove(); }
   });
 
+  it("skips a focused side panel whose tab has a header with buttons of its own", () => {
+    const root = fixture(`
+      <header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header>
+      <div data-split-pane-id="side" data-focused="true"><section><header><button>Filter</button></header></section></div>`);
+    try {
+      const button = root.querySelector("button")!;
+      expect(resolveMenuAnchor(document, "PRs (2)", null)).toEqual({ anchor: button, toggleTarget: button });
+      expect(resolveMenuAnchor(document, "PRs (2)", "side")).toEqual({ anchor: button, toggleTarget: button });
+      stubRect(button.closest("header")!, 0, 0, 1_024, 46);
+      stubRect(button, 854, 6, 72, 28);
+      expect(menuPlacement(findMenuAnchor(document, "PRs (2)"), 1024, 768)).toEqual({ top: 59, left: 626, width: 300, caretLeft: 264 });
+    } finally { root.remove(); }
+  });
+
+  it("skips an inert pane, named or focused", () => {
+    const root = fixture(`
+      <div data-split-pane-id="a" data-focused="true" inert><header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header></div>
+      <div data-split-pane-id="b"><header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header></div>
+      <div data-split-pane-id="c" data-focused="true"><header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header></div>`);
+    try {
+      const [, second, third] = Array.from(root.querySelectorAll("button"));
+      expect(findMenuAnchor(document, "PRs (2)", "a")).toBe(third);
+      expect(findMenuAnchor(document, "PRs (2)")).toBe(third);
+      expect(findMenuAnchor(document, "PRs (2)", "b")).toBe(second);
+    } finally { root.remove(); }
+  });
+
   it("uses the named pane over the focused one, unless it is hidden or has no header", () => {
     const root = fixture(`
       <div data-split-pane-id='a"]'><header><span data-thread-header-responsive-action><button>PRs (2)</button></span></header></div>
@@ -894,7 +1337,7 @@ describe("menu anchoring", () => {
     } finally { root.remove(); }
   });
 
-  it("uses Thread actions on narrow split panes and falls back below 520px", () => {
+  it("uses Thread actions on narrow split panes and falls back at the host's compact width", () => {
     const root = fixture('<div data-split-pane-id="one" data-focused="true"><header><button aria-label="Thread actions"></button></header></div>');
     try {
       const button = root.querySelector("button")!;
@@ -902,7 +1345,9 @@ describe("menu anchoring", () => {
       const anchor = findMenuAnchor(document, "PRs (2)");
       expect(anchor).toBe(button);
       expect(menuPlacement(anchor, 1024, 768)).toEqual({ top: 48, left: 8, width: 300, caretLeft: 21 });
-      expect(menuPlacement(anchor, 519, 768)).toBeNull();
+      expect(menuPlacement(anchor, 768, 768)).toEqual({ top: 48, left: 8, width: 300, caretLeft: 21 });
+      expect(menuPlacement(anchor, 767, 768)).toBeNull();
+      expect(menuPlacement(anchor, 520, 768)).toBeNull();
       expect(menuPlacement(null, 1024, 768)).toBeNull();
     } finally { root.remove(); }
   });
