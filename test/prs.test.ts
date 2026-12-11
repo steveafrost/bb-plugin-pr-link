@@ -108,7 +108,7 @@ test("matches URL hosts in any case", () => {
 });
 
 test("a .git suffix does not get a placeholder past the filter", () => {
-  assert.deepEqual(labels("https://github.com/acme/repo.git/pull/6 owner/repo.git#1 acme/Repository.GIT#2"), []);
+  assert.deepEqual(labels("https://github.com/owner/repo.git/pull/6 owner/repo.git#1 acme/Repository.GIT#2"), []);
   assert.deepEqual(labels("https://github.com/acme/widgets.git/pull/6"), ["acme/widgets#6"]);
 });
 
@@ -137,6 +137,91 @@ test("bb-marketplace shorthand routes to Delta from its cut-over", () => {
   assert.deepEqual(url(`${marketplace}#139`), [`https://github.com/${marketplace}/pull/139`]);
   assert.deepEqual(url(`https://github.com/${marketplace}/pull/139`, CUTOVER), [`https://github.com/${marketplace}/pull/139`]);
   assert.deepEqual(url("shopify-playground/tributary#22", CUTOVER), ["https://github.com/shopify-playground/tributary/pull/22"]);
+});
+
+const ORG_CUTOVER = Date.UTC(2026, 11, 9);
+
+test("every shopify-playground repo routes to Delta from the day the org left GitHub", () => {
+  const url = (text: string, createdAt?: number) => findPrRefs(text, createdAt).map(prUrl);
+  assert.deepEqual(url("shopify-playground/tributary#22", ORG_CUTOVER - 1), ["https://github.com/shopify-playground/tributary/pull/22"]);
+  assert.deepEqual(url("shopify-playground/tributary#22", ORG_CUTOVER), ["https://delta.shopify.io/shopify-playground/tributary/pull/22"]);
+  assert.deepEqual(url("Shopify-Playground/Tributary#22", ORG_CUTOVER + 1), ["https://delta.shopify.io/Shopify-Playground/Tributary/pull/22"]);
+  assert.deepEqual(
+    url("https://byor.quick.shopify.io/repos/shopify-playground/scribe/pulls/3", ORG_CUTOVER),
+    ["https://delta.shopify.io/shopify-playground/scribe/pull/3"],
+  );
+  assert.deepEqual(
+    url("https://byor.quick.shopify.io/repos/shopify-playground/scribe/pulls/3", ORG_CUTOVER - 1),
+    ["https://github.com/shopify-playground/scribe/pull/3"],
+  );
+  // No timestamp, another org, or an explicit github.com link: nothing proves Delta.
+  assert.deepEqual(url("shopify-playground/tributary#22"), ["https://github.com/shopify-playground/tributary/pull/22"]);
+  assert.deepEqual(url("shopify-playgrounds/tributary#22", ORG_CUTOVER), ["https://github.com/shopify-playgrounds/tributary/pull/22"]);
+  assert.deepEqual(url("https://github.com/shopify-playground/tributary/pull/22", ORG_CUTOVER), ["https://github.com/shopify-playground/tributary/pull/22"]);
+  // bb-marketplace keeps its own, earlier date.
+  assert.deepEqual(url(`${marketplace}#139`, CUTOVER), [`https://delta.shopify.io/${marketplace}/pull/139`]);
+  assert.deepEqual(url(`${marketplace}#139`, CUTOVER - 1), [`https://github.com/${marketplace}/pull/139`]);
+});
+
+test("shorthand in an issues-only repo is an issue, not a PR", () => {
+  assert.deepEqual(labels("tracked in shop/issues-lending#1012, acme/issues#42 and Shop/Issues-Capital#7"), []);
+  assert.deepEqual(labels("acme/issuestracker#3 acme/known-issues#4"), ["acme/issuestracker#3", "acme/known-issues#4"]);
+  assert.deepEqual(labels("https://github.com/shop/issues-lending/pull/12"), ["shop/issues-lending#12"]);
+  assert.deepEqual(labels("https://delta.shopify.io/shop/issues/pull/13"), ["shop/issues#13"]);
+});
+
+test("a number that runs into more text is a heading anchor, not a PR", () => {
+  assert.deepEqual(labels("see docs/setup#2-install, acme/app#123abc, acme/app#123_abc and acme/app#12-3"), []);
+  assert.deepEqual(labels("acme/app#123. acme/app#124, (acme/app#125) acme/app#126_ acme/app#127"), [
+    "acme/app#123", "acme/app#124", "acme/app#125", "acme/app#126", "acme/app#127",
+  ]);
+});
+
+test("finds Graphite links to GitHub PRs", () => {
+  const [com, dev] = findPrRefs(
+    "https://app.graphite.com/github/pr/ShopifyFRS/bourgeois/47578 and https://app.graphite.dev/github/pr/acme/app/12/fix-the-thing",
+  );
+  assert.deepEqual([com, dev].map((ref) => prUrl(ref!)), [
+    "https://github.com/ShopifyFRS/bourgeois/pull/47578",
+    "https://github.com/acme/app/pull/12",
+  ]);
+  assert.deepEqual([com!.onGitHub, com!.onDelta, dev!.onGitHub, dev!.onDelta], [true, undefined, true, undefined]);
+  assert.deepEqual(labels("https://app.graphite.com/github/ShopifyFRS/bourgeois/47578 https://graphite.com/github/pr/acme/app/1"), []);
+  // GitHub evidence: the Graphite link and a later Delta link are two entries, and shorthand joins the link.
+  const delta = "https://delta.shopify.io/acme/app/pull/12";
+  assert.deepEqual(latestPrs(["https://app.graphite.com/github/pr/acme/app/12", delta]).map(prUrl), [delta, "https://github.com/acme/app/pull/12"]);
+  assert.equal(latestPrs(["https://app.graphite.com/github/pr/acme/app/12", "acme/app#12"])[0]!.onGitHub, true);
+});
+
+test("each kind of link carries exactly its own host evidence", () => {
+  const evidence = (text: string) => findPrRefs(text).map((ref) => [ref.onGitHub ?? false, ref.onDelta ?? false]);
+  assert.deepEqual(evidence("https://byor.quick.shopify.io/repos/acme/app/pulls/1"), [[false, false]]);
+  assert.deepEqual(evidence("https://github.com/acme/app/pull/1"), [[true, false]]);
+  assert.deepEqual(evidence("https://delta.shopify.io/acme/app/pull/1"), [[false, true]]);
+  assert.deepEqual(evidence("https://app.graphite.com/github/pr/acme/app/1"), [[true, false]]);
+  assert.deepEqual(evidence("acme/app#1"), [[false, false]]);
+  // The file-link filter is for shorthand only, whichever alternative comes before it.
+  assert.deepEqual(labels("https://app.graphite.com/github/pr/my_org/notes.md/9 my_org/notes.md#9"), ["my_org/notes.md#9"]);
+});
+
+test("a URL is a placeholder only when both halves are stand-ins", () => {
+  assert.deepEqual(labels("https://github.com/Shopify/example/pull/5 https://github.com/user/dotfiles/pull/9"), ["Shopify/example#5", "user/dotfiles#9"]);
+  assert.deepEqual(labels("https://delta.shopify.io/acme/repo/pull/3 https://byor.quick.shopify.io/repos/org/tools/pulls/4"), ["acme/repo#3", "org/tools#4"]);
+  assert.deepEqual(labels("https://app.graphite.com/github/pr/acme/example/8"), ["acme/example#8"]);
+  assert.deepEqual(labels("https://github.com/your-org/repo/pull/6 https://delta.shopify.io/owner/repo/pull/1 https://github.com/x/y/pull/2"), []);
+  assert.deepEqual(labels("https://app.graphite.com/github/pr/owner/repo/1 https://byor.quick.shopify.io/repos/org/repository/pulls/1"), []);
+  // Shorthand stays strict: one stand-in half is enough.
+  assert.deepEqual(labels("Shopify/example#5 user/dotfiles#9 acme/repo#3"), []);
+});
+
+test("matches shorthand inside Markdown underscore italics and bold", () => {
+  const url = (text: string) => findPrRefs(text).map(prUrl);
+  assert.deepEqual(url("_shop/world#2700000_"), ["https://delta.shopify.io/shop/world/pull/2700000"]);
+  assert.deepEqual(url("__shop/world#2700000__ and *shop/world#2700001*"), [
+    "https://delta.shopify.io/shop/world/pull/2700000", "https://delta.shopify.io/shop/world/pull/2700001",
+  ]);
+  // An underscore inside a word is part of the name, which is not a GitHub owner.
+  assert.deepEqual(labels("foo_shop/world#1 a_shop/world#2 my_org/app#3"), []);
 });
 
 test("latestPrs takes messages with timestamps", () => {

@@ -1,7 +1,8 @@
 .pr-link-overlay {
   position: fixed;
   inset: 0;
-  /* Level with the host's popups, below its dialogs and command palette. */
+  /* Level with the host's popups and bottom drawer, below its dialogs and command palette.
+     It is the last child of the body, so it paints over the others at this level. */
   z-index: 50;
   display: grid;
   place-items: center;

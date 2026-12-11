@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import {
   definePluginApp,
   experimental_Icon as Icon,
@@ -40,14 +41,14 @@ type ThreadRefresh = {
   controller?: AbortController;
   /** A timeline read succeeded at least once. */
   loaded: boolean;
-  /** The first read, which also pages back through older turns, succeeded. */
-  backfilled: boolean;
   /** When the latest read started. */
   fetchedAt?: number;
   retryTimer?: ReturnType<typeof setTimeout>;
   retryCount: number;
+  /** The next read of a thread whose turn is running. */
+  pollTimer?: ReturnType<typeof setTimeout>;
 };
-/** What a read changed in `trigger`, so a failed read can undo it and a retry can redo it. */
+/** What a read changed in `trigger`, so a read that fails for good can undo it. */
 type TriggerChange = { from: Trigger | undefined; to: Trigger | undefined };
 type TimelineRows = readonly unknown[];
 type OlderCursor = { anchorId: string; anchorSeq: number } | null | undefined;
@@ -56,38 +57,66 @@ const PAGE_SEGMENTS = "100";
 const MAX_INITIAL_PAGES = 5;
 const RETRY_DELAYS_MS = [2_000, 8_000];
 const MAX_HIDDEN_THREADS = 64;
+/** A running turn sends no status change per message, so a shown thread is read again this often. */
+const ACTIVE_POLL_MS = 30_000;
+/** A turn is under way. `error` is a resting state like `idle`. */
+const isRunning = (status: Trigger["status"] | undefined) => status !== undefined && status !== "idle" && status !== "error";
+const prsIn = (rows: TimelineRows) => latestPrs(conversationMessages(rows));
 
 function createPrStore(sdk: PluginBrowserBbSdk) {
   const prs = externalStore<ReadonlyMap<string, readonly PrRef[]>>(new Map());
   const refreshes = new Map<string, ThreadRefresh>();
 
-  /** Rows of the latest window and, on a thread's first read, of the pages before it; oldest first. */
-  async function readRows(threadId: string, entry: ThreadRefresh, signal: AbortSignal): Promise<TimelineRows | null> {
+  /** Threads whose older pages were read. Outlives a thread's time on screen, so a revisit reads one page. */
+  const backfilled = new Set<string>();
+
+  /**
+   * Read the latest window and store its PRs. A thread's first read stores that
+   * window at once, then pages back through older turns.
+   */
+  async function read(threadId: string, entry: ThreadRefresh, signal: AbortSignal): Promise<void> {
     const query = { threadId, includeNestedRows: "true", segmentLimit: PAGE_SEGMENTS, deferContent: "true", signal } as const;
     const latest = await sdk.threads.timeline(query);
-    const pages: TimelineRows[] = [latest.rows];
-    if (entry.backfilled) return latest.rows;
+    if (signal.aborted) return;
     let cursor: OlderCursor = latest.timelinePage?.olderCursor;
+    const hasOlder = Boolean(cursor);
+    if (!hasOlder || backfilled.has(threadId)) {
+      entry.loaded = true;
+      entry.retryCount = 0;
+      // One page that is the whole thread replaces the list: an edited or deleted mention goes away.
+      if (!hasOlder) backfilled.add(threadId);
+      store(threadId, prsIn(latest.rows), !hasOlder);
+      return;
+    }
+
+    // Show the newest PRs now. If an older page fails, they stay and a retry reads the rest.
+    store(threadId, prsIn(latest.rows), false);
+    const pages: TimelineRows[] = [latest.rows];
     for (let page = 1; cursor && page < MAX_INITIAL_PAGES; page++) {
-      if (signal.aborted) return null;
       const older: { rows: TimelineRows; timelinePage?: { olderCursor?: OlderCursor } } = await sdk.threads.timeline({
         ...query, beforeAnchorSeq: String(cursor.anchorSeq), beforeAnchorId: cursor.anchorId,
       });
+      if (signal.aborted) return;
       pages.unshift(older.rows);
       cursor = older.timelinePage?.olderCursor;
+      // Only a walk that reached the first message read the whole thread.
+      store(threadId, prsIn(pages.flat()), !cursor);
     }
-    return pages.flat();
+    entry.loaded = true;
+    entry.retryCount = 0;
+    backfilled.add(threadId);
   }
 
-  function store(threadId: string, fresh: readonly PrRef[]) {
+  /** `complete`: `fresh` is every PR in the thread, so it replaces the list instead of adding to it. */
+  function store(threadId: string, fresh: readonly PrRef[], complete: boolean) {
     const earlier = prs.get();
     const before = earlier.get(threadId);
-    const merged = mergePrs(fresh, before ?? []);
-    if (before ? prsEqual(merged, before) : merged.length === 0) return;
+    const list = complete ? fresh : mergePrs(fresh, before ?? []);
+    if (before ? prsEqual(list, before) : list.length === 0) return;
     const next = new Map(earlier);
     // Re-insert so the thread is the most recently used.
     next.delete(threadId);
-    next.set(threadId, merged);
+    if (list.length > 0) next.set(threadId, list);
     prs.set(next);
   }
 
@@ -96,6 +125,18 @@ function createPrStore(sdk: PluginBrowserBbSdk) {
     entry.controller = undefined;
     clearTimeout(entry.retryTimer);
     entry.retryTimer = undefined;
+    clearTimeout(entry.pollTimer);
+    entry.pollTimer = undefined;
+  }
+
+  /** While a shown thread's turn runs, read its latest page again after a pause. */
+  function schedulePoll(threadId: string, entry: ThreadRefresh) {
+    if (!isRunning(entry.trigger?.status)) return;
+    entry.pollTimer = setTimeout(() => {
+      entry.pollTimer = undefined;
+      if (refreshes.get(threadId) !== entry || entry.controller || entry.retryTimer) return;
+      if (isRunning(entry.trigger?.status)) start(threadId, entry, null);
+    }, ACTIVE_POLL_MS);
   }
 
   function start(threadId: string, entry: ThreadRefresh, change: TriggerChange | null) {
@@ -103,26 +144,25 @@ function createPrStore(sdk: PluginBrowserBbSdk) {
     const controller = new AbortController();
     entry.controller = controller;
     entry.fetchedAt = Date.now();
-    void readRows(threadId, entry, controller.signal)
-      .then((rows) => {
-        if (!rows || controller.signal.aborted) return;
-        entry.loaded = true;
-        entry.backfilled = true;
-        entry.retryCount = 0;
-        store(threadId, latestPrs(conversationMessages(rows)));
+    void read(threadId, entry, controller.signal)
+      .then(() => {
+        if (controller.signal.aborted || refreshes.get(threadId) !== entry) return;
+        schedulePoll(threadId, entry);
       })
       .catch(() => {
         // Offline or the thread is gone: keep earlier PRs. An aborted read has a newer one behind it.
         if (controller.signal.aborted || refreshes.get(threadId) !== entry) return;
-        // Undo the trigger so the same change still counts as one after the retries.
-        if (change && entry.trigger === change.to) entry.trigger = change.from;
         const delay = RETRY_DELAYS_MS[entry.retryCount];
-        if (delay === undefined) return;
+        if (delay === undefined) {
+          // Out of retries: undo the trigger so the same change still counts as one the next time it is seen.
+          // Until then the trigger stands, so an unrelated update does not cut the backoff short.
+          if (change && entry.trigger === change.to) entry.trigger = change.from;
+          return;
+        }
         entry.retryCount++;
         entry.retryTimer = setTimeout(() => {
           entry.retryTimer = undefined;
           if (refreshes.get(threadId) !== entry) return;
-          if (change && entry.trigger === change.from) entry.trigger = change.to;
           start(threadId, entry, change);
         }, delay);
       })
@@ -136,9 +176,9 @@ function createPrStore(sdk: PluginBrowserBbSdk) {
     const statusChanged = previous !== undefined && next !== undefined && previous.status !== next.status;
     const idleTimeChanged = previous?.updatedAt !== undefined && next?.updatedAt !== undefined
       && previous.updatedAt !== next.updatedAt;
-    // A thread with no target (archived, not loaded) has no baseline until its watcher resolves.
-    // An update after the read started is one that read can have missed.
-    const updatedSinceRead = previous === undefined && next?.updatedAt !== undefined
+    // No idle timestamp yet (the target has none, and an archived thread has no target): nothing to
+    // compare with until the watcher resolves. An update after the read started is one that read can have missed.
+    const updatedSinceRead = previous?.updatedAt === undefined && next?.updatedAt !== undefined
       && entry.fetchedAt !== undefined && next.updatedAt > entry.fetchedAt;
     const changed = statusChanged || idleTimeChanged || updatedSinceRead;
 
@@ -161,8 +201,10 @@ function createPrStore(sdk: PluginBrowserBbSdk) {
     }
     const hidden = [...current].filter(([id]) => !visible.has(id));
     const kept = hidden.filter(([, list]) => list.length > 0).slice(-MAX_HIDDEN_THREADS);
-    if (kept.length === hidden.length) return;
     const keep = new Set(kept.map(([id]) => id));
+    // A thread whose PRs were dropped starts over, older pages included, when it is shown again.
+    for (const id of backfilled) if (!visible.has(id) && !keep.has(id)) backfilled.delete(id);
+    if (kept.length === hidden.length) return;
     prs.set(new Map([...current].filter(([id]) => visible.has(id) || keep.has(id))));
   }
 
@@ -180,11 +222,13 @@ function createPrStore(sdk: PluginBrowserBbSdk) {
       for (const id of visible) {
         let entry = refreshes.get(id);
         if (!entry) {
-          entry = { watched: false, loaded: false, backfilled: false, retryCount: 0 };
+          entry = { watched: false, loaded: false, retryCount: 0 };
           refreshes.set(id, entry);
         }
         // Once ready, the watcher owns the trigger; the target may still have an older status.
         if (!entry.watched) refresh(id, entry, targets.get(id));
+        // The watcher speaks only when its thread changes, so a read that ran out of retries starts again here.
+        else if (!entry.loaded && !entry.controller && !entry.retryTimer) refresh(id, entry, entry.trigger ?? targets.get(id));
       }
     },
     watch(threadId: string, trigger?: Trigger) {
@@ -203,6 +247,7 @@ function createPrStore(sdk: PluginBrowserBbSdk) {
     dispose() {
       for (const entry of refreshes.values()) stop(entry);
       refreshes.clear();
+      backfilled.clear();
       prs.set(new Map());
     },
   };
@@ -233,12 +278,13 @@ function useMentionedPrs({ threadIds, experimental_threads }: PluginThreadAction
   }, [store, threadIds, experimental_threads]);
 
   // Reads that failed while offline are done with their retries by the time the connection is back.
+  // The first connection ("connecting") is not a return: the first reads are already under way.
   const connection = useRealtimeConnectionState();
   const lastConnection = useRef(connection);
   useEffect(() => {
     const was = lastConnection.current;
     lastConnection.current = connection;
-    if (was !== "connected" && connection === "connected") store.refreshAll();
+    if (was === "reconnecting" && connection === "connected") store.refreshAll();
   }, [store, connection]);
 
   return useSyncExternalStore(store.prs.subscribe, store.prs.get);
@@ -265,20 +311,24 @@ const VIEWPORT_MARGIN = 8;
 const HEADER_GAP = 6;
 const CARET = 7;
 const CARET_INSET = 14;
+/** BB's compact layout: `@media (max-width: 767px)`. */
+const COMPACT_MAX_WIDTH = 767;
 const RESPONSIVE_ACTION = "[data-thread-header-responsive-action]";
 const THREAD_ACTIONS = 'button[aria-label="Thread actions"]';
 
-const FOCUSED_PANES = '[data-split-pane-id][data-focused="true"]:not([aria-hidden="true"])';
-const THREAD_HEADER = `header ${RESPONSIVE_ACTION}, header ${THREAD_ACTIONS}, header button`;
+const SHOWN_PANE = '[data-split-pane-id]:not([aria-hidden="true"]):not([inert])';
+const FOCUSED_PANES = `${SHOWN_PANE}[data-focused="true"]`;
+const THREAD_HEADER = `header ${RESPONSIVE_ACTION}, header ${THREAD_ACTIONS}`;
 
 /**
  * The pane whose header has the action. The side panel is a focused split pane
- * too, so a pane only counts when it has a thread header.
+ * too, and its tabs have headers with buttons of their own, so a pane only
+ * counts when its header has the thread's actions.
  */
 function menuScope(doc: Document, focusedPaneId?: string | null): ParentNode {
   const hasThreadHeader = (pane: Element) => pane.querySelector(THREAD_HEADER) !== null;
   if (focusedPaneId) {
-    const pane = Array.from(doc.querySelectorAll('[data-split-pane-id]:not([aria-hidden="true"])'))
+    const pane = Array.from(doc.querySelectorAll(SHOWN_PANE))
       .find((element) => element.getAttribute("data-split-pane-id") === focusedPaneId && hasThreadHeader(element));
     if (pane) return pane;
   }
@@ -320,7 +370,8 @@ export function findMenuAnchor(doc: Document, label: string, focusedPaneId?: str
 }
 
 export function menuPlacement(anchor: HTMLElement | null, viewportWidth: number, viewportHeight: number) {
-  if (!anchor || viewportWidth < 520) return null;
+  // At BB's compact breakpoint the header's actions are in a bottom drawer, which has no place to hang a menu.
+  if (!anchor || viewportWidth <= COMPACT_MAX_WIDTH) return null;
   const rect = anchor.getBoundingClientRect();
   if (!rect.width) return null;
   const headerBottom = anchor.closest("header")?.getBoundingClientRect().bottom ?? rect.bottom;
@@ -340,6 +391,8 @@ type MenuState = {
   anchor: HTMLElement | null;
   toggleTarget: HTMLElement | null;
   placement: Placement;
+  /** The host's link opener, which follows the "open links in the in-app Browser" setting. */
+  openUrl: (url: string) => boolean;
 };
 
 /** The split layout as `PrLinkMenu` last saw it: a thread action's `run` has no hooks to read it. */
@@ -370,16 +423,19 @@ function focusAnchor(anchor: HTMLElement | null) {
   }
 }
 
-function toggleMenuForThread(threadId: string, prs: readonly PrRef[], label: string) {
+function toggleMenuForThread(threadId: string, prs: readonly PrRef[], label: string, openUrl: MenuState["openUrl"]) {
   if (openMenu?.threadId === threadId) {
+    // The menu item with focus goes away with the menu: keep focus on the button that was pressed.
+    const target = openMenu.toggleTarget ?? openMenu.anchor;
     setMenu(null);
+    focusAnchor(target);
     return;
   }
   const paneId = splitLayout?.panes.find((pane) => pane.threadId === threadId)?.paneId
     ?? splitLayout?.panes.find((pane) => pane.isFocused)?.paneId
     ?? null;
   const { anchor, toggleTarget } = resolveMenuAnchor(document, label, paneId);
-  setMenu({ threadId, prs, anchor, toggleTarget, placement: menuPlacement(anchor, window.innerWidth, window.innerHeight) });
+  setMenu({ threadId, prs, anchor, toggleTarget, openUrl, placement: menuPlacement(anchor, window.innerWidth, window.innerHeight) });
 }
 
 const MENU_ITEM = '[role="menuitem"]';
@@ -426,6 +482,8 @@ function PrLinkMenu() {
     setMenu(null);
     splitLayout = null;
   }, []);
+  // A moved placement holds its menu, and through it the header's DOM nodes: let go when that menu closes.
+  useLayoutEffect(() => () => setMoved(null), [menu]);
 
   useLayoutEffect(() => {
     if (!menu) return;
@@ -447,9 +505,11 @@ function PrLinkMenu() {
     const onFocusIn = (event: FocusEvent) => {
       // Closing hands focus to the trigger before this effect is cleaned up.
       if (getMenu() !== menu || !(event.target instanceof Node) || element.contains(event.target)) return;
-      // BB's popup restores focus to its trigger as it closes. Any other control takes the menu's place.
-      if (isTrigger(event.target)) focusFirst();
-      else close();
+      // BB's popup restores focus to its trigger as it closes: take it back. A header button of the
+      // action's own gets focus from the press that closes the menu, so it keeps it.
+      // Any other control takes the menu's place.
+      if (!isTrigger(event.target)) close();
+      else if (menu.toggleTarget === null) focusFirst();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       // Leave app shortcuts, and keys typed in another control, to their owners.
@@ -502,6 +562,23 @@ function PrLinkMenu() {
       if (event.target instanceof Node && element.contains(event.target)) return;
       syncPlacement();
     };
+    // The header can replace or move the anchor with no change of size, for example when Commit appears.
+    let pendingSync: number | undefined;
+    const scheduleSync = () => {
+      pendingSync ??= window.requestAnimationFrame(() => {
+        pendingSync = undefined;
+        syncPlacement();
+      });
+    };
+    const header = anchor?.closest("header") ?? null;
+    let mutations: MutationObserver | undefined;
+    if (header) {
+      if (typeof MutationObserver !== "undefined") {
+        mutations = new MutationObserver(scheduleSync);
+        mutations.observe(header, { childList: true, subtree: true, characterData: true, attributes: true });
+      }
+      header.addEventListener("transitionend", scheduleSync);
+    }
     let observer: ResizeObserver | undefined;
     if (anchor) {
       if (typeof ResizeObserver !== "undefined") {
@@ -520,6 +597,9 @@ function PrLinkMenu() {
     window.addEventListener("blur", close);
     return () => {
       window.cancelAnimationFrame(frame);
+      if (pendingSync !== undefined) window.cancelAnimationFrame(pendingSync);
+      mutations?.disconnect();
+      header?.removeEventListener("transitionend", scheduleSync);
       observer?.disconnect();
       window.visualViewport?.removeEventListener("resize", syncPlacement);
       document.removeEventListener("scroll", onScroll, true);
@@ -539,7 +619,8 @@ function PrLinkMenu() {
     "--pr-link-caret-left": `${placement.caretLeft}px`,
     "--pr-link-top": `${placement.top}px`,
   } as CSSProperties : undefined;
-  return (
+  // In the body, after BB's bottom drawer and popups, which share this z-index: the later element paints on top.
+  return createPortal(
     <div className="pr-link-overlay" data-anchored={placement !== null}>
       <div ref={menuRef} className="pr-link-menu" role="menu" aria-label="Mentioned pull requests" style={style}>
         <div className="pr-link-menu-items" role="presentation">
@@ -552,7 +633,11 @@ function PrLinkMenu() {
               tabIndex={-1}
               title={prLabel(pr)}
               className="pr-link-item"
-              onClick={() => {
+              onClick={(event) => {
+                // A plain click goes through the host's opener. When it takes the link, UrlLink does not open it again.
+                const plain = !event.defaultPrevented && event.button === 0
+                  && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+                if (plain && menu.openUrl(prUrl(pr))) event.preventDefault();
                 setMenu(null);
                 focusAnchor(menu.anchor);
               }}
@@ -567,7 +652,8 @@ function PrLinkMenu() {
           ))}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -596,7 +682,7 @@ export default definePluginApp((app) => {
         label,
         detail: `Most recent: ${prLabel(latest)}`,
         icon: "GitPullRequest",
-        run: () => toggleMenuForThread(thread.id, prs, label),
+        run: () => toggleMenuForThread(thread.id, prs, label, (url) => navigate.openUrl(url)),
       };
     },
   });

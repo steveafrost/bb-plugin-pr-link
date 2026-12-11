@@ -2,7 +2,7 @@
  * A pull request named in chat: owner/repo and number. `onDelta` is set when it
  * was mentioned by a delta.shopify.io URL (or by shorthand after its repo moved
  * to Delta), which proves Delta hosts it. `onGitHub` is set when it was
- * mentioned by a github.com URL.
+ * mentioned by a github.com URL or a Graphite link to a GitHub PR.
  */
 export type PrRef = { owner: string; repo: string; number: number; onDelta?: boolean; onGitHub?: boolean };
 
@@ -10,10 +10,11 @@ export type PrRef = { owner: string; repo: string; number: number; onDelta?: boo
 export type ConversationMessage = { text: string; createdAt?: number };
 
 const SEGMENT = "[A-Za-z0-9_.-]+";
-/** Indexes of the alternatives in PATTERN (each alternative has 3 groups). */
+/** Indexes of the alternatives in PATTERN (each alternative has 3 groups). BYOR is 0 and proves no host. */
 const GITHUB_ALTERNATIVE = 1;
 const DELTA_ALTERNATIVE = 2;
-const BARE_ALTERNATIVE = 3;
+const GRAPHITE_ALTERNATIVE = 3;
+const BARE_ALTERNATIVE = 4;
 // Each alternative captures owner, repo, number. Issues are deliberately not matched.
 const PATTERN = new RegExp(
   [
@@ -23,8 +24,11 @@ const PATTERN = new RegExp(
     `https?://(?:www\\.)?github\\.com/(${SEGMENT})/(${SEGMENT})/pull/(\\d+)`,
     // https://delta.shopify.io/[repos/]shop/world/pull[s]/123
     `https?://delta\\.shopify\\.io/(?:repos/)?(${SEGMENT})/(${SEGMENT})/pulls?/(\\d+)`,
-    // shop/world#123 (not part of a path or URL)
-    `(?<![\\w/.:-])(${SEGMENT})/(${SEGMENT})#(\\d+)\\b`,
+    // https://app.graphite.com/github/pr/shop/world/123[/title]: Graphite reviews GitHub PRs
+    `https?://app\\.graphite\\.(?:dev|com)/github/pr/(${SEGMENT})/(${SEGMENT})/(\\d+)`,
+    // shop/world#123 (not part of a path or URL). Markdown italics ("_shop/world#1_") may wrap it;
+    // "docs/setup#2-install" and "foo/bar#123abc" are heading anchors, not PR numbers.
+    `(?<![A-Za-z0-9/.:-])(?<![A-Za-z0-9]_)([A-Za-z0-9][A-Za-z0-9_.-]*)/(${SEGMENT})#(\\d+)(?![A-Za-z0-9-])(?!_[A-Za-z0-9])`,
   ].join("|"),
   "gi",
 );
@@ -33,6 +37,12 @@ const PATTERN = new RegExp(
 const DELTA_MIGRATED_REPOS: Readonly<Record<string, number>> = {
   "shopify-playground/bb-marketplace": Date.UTC(2026, 11, 7),
 };
+/** Organizations that moved to Delta as a whole. A repo listed above keeps its own, earlier date. */
+const DELTA_MIGRATED_OWNERS: Readonly<Record<string, number>> = {
+  "shopify-playground": Date.UTC(2026, 11, 9),
+};
+const deltaCutover = (owner: string, repo: string): number | undefined =>
+  DELTA_MIGRATED_REPOS[`${owner}/${repo}`.toLowerCase()] ?? DELTA_MIGRATED_OWNERS[owner.toLowerCase()];
 
 // "src/app.tsx#12" is a file link, not a PR. GitHub owners have no "_" or ".", and are not all digits.
 const BARE_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/;
@@ -50,11 +60,20 @@ const isFileLink = (owner: string, repo: string) => !BARE_OWNER.test(owner) || /
 // Example text in docs and chat ("owner/repo#123"), not a real PR.
 const PLACEHOLDER_OWNERS = new Set(["owner", "org", "organization", "user", "username", "your-org", "your-name", "you", "example", "foo"]);
 const PLACEHOLDER_REPOS = new Set(["repo", "repository", "your-repo", "example", "bar"]);
-const isPlaceholder = (owner: string, repo: string) =>
-  PLACEHOLDER_OWNERS.has(owner.toLowerCase()) ||
-  PLACEHOLDER_REPOS.has(repo.toLowerCase()) ||
+/**
+ * Shorthand is example text when either half is a stand-in. A URL names a real
+ * repo ("Shopify/example", "user/dotfiles"), so both halves must be stand-ins.
+ */
+function isPlaceholder(owner: string, repo: string, shorthand: boolean) {
+  const placeholderOwner = PLACEHOLDER_OWNERS.has(owner.toLowerCase());
+  const placeholderRepo = PLACEHOLDER_REPOS.has(repo.toLowerCase());
   // "x/y#1", "a/b#2": single-letter stand-ins
-  (owner.length === 1 && repo.length === 1);
+  const singleLetters = owner.length === 1 && repo.length === 1;
+  return (shorthand ? placeholderOwner || placeholderRepo : placeholderOwner && placeholderRepo) || singleLetters;
+}
+
+// "shop/issues-lending#1012" is an issue: these repos hold issues only. A /pull/ URL still names a PR.
+const isIssuesRepo = (repo: string) => /^issues(?:-|$)/i.test(repo);
 
 const keyOf = (ref: PrRef) => `${ref.owner}/${ref.repo}#${ref.number}`.toLowerCase();
 
@@ -72,14 +91,16 @@ export function findPrRefs(text: string, createdAt?: number): PrRef[] {
     const repo = rawRepo.replace(/\.git$/i, "");
     const number = Number(digits);
     const alternative = start / 3;
-    if (!repo || isPlaceholder(owner, repo)) continue;
+    const shorthand = alternative === BARE_ALTERNATIVE;
+    if (!repo || isPlaceholder(owner, repo, shorthand)) continue;
     if (owner.includes("..") || repo.includes("..") || !Number.isSafeInteger(number) || number <= 0) continue;
-    if (alternative === BARE_ALTERNATIVE && isFileLink(owner, repo)) continue;
+    if (shorthand && (isFileLink(owner, repo) || isIssuesRepo(repo))) continue;
     const ref: PrRef = { owner, repo, number };
     if (alternative === DELTA_ALTERNATIVE) ref.onDelta = true;
-    else if (alternative === GITHUB_ALTERNATIVE) ref.onGitHub = true;
+    else if (alternative === GITHUB_ALTERNATIVE || alternative === GRAPHITE_ALTERNATIVE) ref.onGitHub = true;
     else {
-      const cutover = DELTA_MIGRATED_REPOS[`${owner}/${repo}`.toLowerCase()];
+      // Shorthand and BYOR links prove no host: the repo and the date decide.
+      const cutover = deltaCutover(owner, repo);
       if (cutover !== undefined && createdAt !== undefined && createdAt >= cutover) ref.onDelta = true;
     }
     refs.push(ref);
